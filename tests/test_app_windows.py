@@ -467,7 +467,7 @@ SETTINGS = APP + PREFIX + textwrap.dedent("""
     from gi.repository import Pango
     for name in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
         os.environ.pop(name, None)
-    SECRET = "AIza-secret-key-0123456789"
+    SECRET = "AIza-secret-key-0123456789"  # gitleaks:allow (fake key)
 
     def go():
         app.on_settings()

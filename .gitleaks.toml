@@ -1,0 +1,14 @@
+# gitleaks: the default rules, and the fake keys the tests use. A `gitleaks:allow` comment covers a line only
+# from the commit that added it, while CI scans the full history, so the fakes are also listed here, by exact
+# value and only under tests/.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Fake keys in the tests (none is a real credential)"
+condition = "AND"
+paths = ['''^tests/''']
+regexes = [
+    '''^AKIAABCDEFGHIJKLMNOP$''',
+    '''^AIza-secret-key-0123456789$''',
+]

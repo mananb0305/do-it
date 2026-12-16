@@ -18,13 +18,22 @@ concurrency:
 jobs:
   linux:
     name: Install and test (Linux)
-    runs-on: ubuntu-latest
+    # 26.04 by name: the app needs libadwaita 1.7 or newer (Adw.Spinner, Adw.ToggleGroup); 24.04 has 1.5.
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
+      # pip builds pycairo and PyGObject from source (cairo, girepository-2.0). The tests draw the app's GTK4 and
+      # libadwaita windows on their own Broadway display (gtk4-broadwayd) and run the capture's GStreamer pipeline.
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libcairo2-dev libgirepository-2.0-dev \
+            gir1.2-gtk-4.0 gir1.2-adw-1 libgtk-4-bin \
+            gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 gstreamer1.0-plugins-base
       - name: One-command install (brain only)
         run: scripts/install.sh --brain
       - name: Python tests
@@ -34,20 +43,22 @@ jobs:
 
   secrets:
     name: Secret scan (gitleaks)
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
       GITLEAKS_VERSION: "8.30.1"
-      GITLEAKS_SHA256: b40ab0ae55c505963e365f271a8d3846efbc170aa17f2607f13df610a9aeb6a5  # darwin_arm64
+      GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  # linux_x64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0
       - name: Install gitleaks (pinned, checksum verified)
         run: |
-          f="gitleaks_${GITLEAKS_VERSION}_darwin_arm64.tar.gz"
+          f="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
           curl -sSfLo "$RUNNER_TEMP/$f" "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$f"
-          echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/$f" | shasum -a 256 -c -
+          echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/$f" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/$f" -C "$RUNNER_TEMP" gitleaks
+      # .gitleaks.toml: the default rules, and the fake keys the tests use. --verbose names each finding's
+      # file, line and rule; --redact keeps the secret out of the log.
       - name: Scan the full history
-        run: '"$RUNNER_TEMP/gitleaks" detect --source . --no-banner --redact --exit-code 1'
+        run: '"$RUNNER_TEMP/gitleaks" detect --source . --no-banner --redact --verbose --exit-code 1'

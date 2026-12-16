@@ -24,7 +24,7 @@ except (ImportError, ValueError):  # no PyGObject, GTK4 or libadwaita here
     ui = None
 needs_gtk = pytest.mark.skipif(ui is None, reason="PyGObject with GTK4 and libadwaita is not installed")
 
-SECRET = "AIza-secret-key-0123456789"
+SECRET = "AIza-secret-key-0123456789"  # gitleaks:allow (fake key)
 
 
 def wait_for(cond, timeout=3.0):

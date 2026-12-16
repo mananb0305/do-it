@@ -90,7 +90,7 @@ DENIES = [
     ('type "echo $IFS"', KITTY), ('type "eval $x"', KITTY), ('type "hyprctl dispatch exit"', KITTY),
     ('type "my password is hunter2!"', FIREFOX), ('type "password: abc123"', EDITOR), ('type "4111 1111 1111 1111"', FIREFOX),
     ('type "4111-1111-1111-1111"', COMPOSE), ('type "sk-abcdefghijklmnopqrstuvwx"', EDITOR),
-    ('type "ghp_abcdefghijklmnopqrstuvwxyz0123"', EDITOR), ('type "AKIAABCDEFGHIJKLMNOP"', EDITOR),
+    ('type "ghp_abcdefghijklmnopqrstuvwxyz0123"', EDITOR), ('type "AKIAABCDEFGHIJKLMNOP"', EDITOR),  # gitleaks:allow (fake key)
     ('type "your code is 482913"', COMPOSE), ('say "your code is 482913"', NOWHERE), ('say "card 5500 0000 0000 0004"', NOWHERE),
     ('text "password: abc123"', NOWHERE), ('point 10 10 "pin: 8841 7"', NOWHERE),
     ('type "hunter2"', PASSWORD), ('press a', PASSWORD), ('type "482913"', VERIFY),
@@ -244,7 +244,7 @@ POS = [  # real secrets: refused wherever they are typed
     "my password is hunter2!", "password: abc123", "passwd=Sup3rS3cret", "pin is 4821", "my pin: 4821", "PIN 4821",
     "pin 123456", "the pin code is 4821", "code: 482913", "2fa code 482913", "security code 4821", "passcode 482913",
     "token = ghp_abcdefghijklmnopqrstuvwxyz0123", "api key: sk-abcdefghijklmnopqrstuvwx", "secret = hunter2!!",
-    "Use this code to sign in: 482913", "code 482913", "4111 1111 1111 1111", "AKIAABCDEFGHIJKLMNOP",
+    "Use this code to sign in: 482913", "code 482913", "4111 1111 1111 1111", "AKIAABCDEFGHIJKLMNOP",  # gitleaks:allow (fake key)
     "password = 'hunter2!'", "pin code 4821", 'token = "abc12345"', "Your Google verification code is 123456",
     "2FA is required for 5000 accounts", "1aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789AbCdEf", "OTP 482913",
 ]
