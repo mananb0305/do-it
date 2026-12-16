@@ -32,14 +32,14 @@ claude mcp add do-it -- "$PWD/.venv/bin/do-it" mcp --live
 ```
 
 
-Start a new Claude Code session and ask it to use do-it. `--live` needs the `input` group, like `run --live`. Esc twice ends driving until you reconnect the server (`/mcp`), touching the mouse or keyboard cancels the step in progress, and risky keys (quit, delete, lock, log out) wait for your yes on the app's island, so a plain `do-it mcp --live` with no app denies them (see [the safeguard](safety.md)). Without `--live` every command is a dry run.
+Start a new Claude Code session and ask it to use do-it. `--live` needs the `input` group, like `run --live`. Esc twice ends driving until you reconnect the server (`/mcp`), a click or key press of yours cancels the step in progress (moving the mouse does not), and risky keys (quit, delete, lock, log out) wait for your yes on the app's island, so a plain `do-it mcp --live` with no app denies them (see [the safeguard](safety.md)). Without `--live` every command is a dry run.
 
 ## The desktop app
 
 `do-it app` runs Do It as a desktop app (GTK4 and libadwaita through PyGObject: `pip install -e ".[app]"` on top of your distribution's `gtk4`, `libadwaita` and `gtk4-layer-shell`). It has five surfaces:
 
 - **The island**, a capsule at the top centre of the screen (a `gtk4-layer-shell` surface, so it needs a Wayland compositor with layer-shell, such as Hyprland). It shows listening, thinking, the step in progress with its count, "Clicking by itself · N" while a standing order runs, a Yes/No question before a consequence, done, and a red "Stopped". Its Stop button stops everything. Without layer-shell (X11) there is no island; the tray and the panel show the same state.
-- **The name tag** by the pointer: "Clicking Send", "Clicking by itself", "Stopped. It is yours."
+- **Do It's cursor**: a yellow cursor that glides to each target and ripples on a click, with a name tag beside it ("Clicking Send", "Clicking by itself", "Stopped. It is yours."). Your own pointer is borrowed for a few milliseconds per click and put back where you left it; GTK 4 buttons are pressed through accessibility without touching it.
 - **The panel**, a chat where each request is a path of steps, with a text entry and a mic button. A correction forks the path and leaves what was cut beside it, struck through.
 - **Settings**: the brain, the speech language and engine, Always listening, Speak answers, risky acts and keys.
 - **The tray icon** (a StatusNotifierItem: quickshell, waybar, KDE, or GNOME with the AppIndicator extension).

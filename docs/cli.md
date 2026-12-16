@@ -25,7 +25,7 @@ do-it run --dry-run --text "search for Jev in the browser" \
   --provider openrouter:anthropic/claude-haiku-5.5 --decider openai:gpt-6-luna
 ```
 
-When the dry run looks right, go live. Do It asks you to confirm first. Press **Esc twice** within one second to stop everything; touching the mouse or keyboard ends the run.
+When the dry run looks right, go live. Do It asks you to confirm first. Press **Esc twice** within one second to stop everything; a click or key press of yours ends the run (moving the mouse does not).
 
 ```bash
 do-it run --live --text "search for Jev in the browser" \
