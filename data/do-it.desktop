@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Do It
+GenericName=Voice assistant
+Comment=Say what you want done on your desktop, and it does it
+Exec=sh -c "set -a; [ ! -f .env ] || . ./.env; set +a; exec .venv/bin/do-it app"
+Path=@ROOT@
+Icon=do-it
+Terminal=false
+Categories=Utility;
+Keywords=voice;assistant;agent;
+StartupNotify=false

@@ -1,0 +1,338 @@
+"""`open "app"` and `focus "app or title"`: start an installed app, or raise a window, in one step.
+
+An app is found among the installed desktop entries by its Name, GenericName, the command in its Exec line and its
+desktop file id, ignoring case, with a close-spelling fallback ("chrome" finds Chromium when no Chrome is installed). It
+is started through its own entry: `gtk-launch ID`, else Hyprland's `exec` with that entry's Exec line, its field codes
+stripped. What the user or the model wrote is only ever compared with names; it is never run. A window is raised with
+Hyprland's `focuswindow` and an address taken from the window list, never from the text.
+"""
+from __future__ import annotations
+
+import asyncio
+import difflib
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+from .app.state import APP_NAME
+from .profile import APP_DIRS
+
+TERMINALS = frozenset({
+    "alacritty", "kitty", "foot", "footclient", "wezterm", "konsole", "xterm", "urxvt", "rxvt", "gnome-terminal",
+    "xfce4-terminal", "tilix", "terminator", "st", "ghostty", "lxterminal", "qterminal", "mate-terminal", "terminology",
+    "sakura", "guake", "yakuake", "cool-retro-term", "ptyxis", "blackbox", "contour", "rio", "warp", "hyper", "tabby",
+})
+WRAPPERS = frozenset({"env", "flatpak", "snap", "sh", "bash", "zsh", "sudo", "nohup", "setsid"})
+FIELD_CODE = re.compile(r"%[fFuUdDnNickvm]")
+ADDRESS = re.compile(r"0x[0-9a-fA-F]+")
+FUZZY = 0.7
+GRACE_S = 0.6  # a new window of some other class is taken for the app's only after it has stood this long
+ENTRY_KEYS = frozenset({"Type", "Name", "GenericName", "Exec", "TryExec", "Terminal", "StartupWMClass", "NoDisplay",
+                        "Hidden", "Categories"})
+
+
+@dataclass(frozen=True)
+class Outcome:
+    """`error` set: it did not happen, and says why. Else `note` says what did."""
+    error: str | None = None
+    note: str = ""
+
+
+@dataclass(frozen=True)
+class Entry:
+    id: str  # the desktop file id, without ".desktop": what gtk-launch takes
+    name: str
+    generic: str
+    exec: str
+    wm_class: str
+    categories: tuple[str, ...]
+    terminal: bool  # the entry asks for a terminal to run in
+
+    @property
+    def command(self) -> str:
+        """The program the Exec line runs, when that says something about the app."""
+        try:
+            words = shlex.split(self.exec)
+        except ValueError:
+            return ""
+        i = 0
+        while i < len(words) and (words[i] == "env" or re.fullmatch(r"[A-Za-z_]\w*=.*", words[i])):
+            i += 1
+        base = os.path.basename(words[i]) if i < len(words) else ""
+        return "" if base in WRAPPERS else base
+
+    @property
+    def short(self) -> str:
+        """The id without its vendor part: org.kde.kwrite -> kwrite."""
+        return self.id.rsplit(".", 1)[-1] if "." in self.id else self.id
+
+    @property
+    def classes(self) -> set[str]:
+        """What a window of this app may call itself."""
+        return {c.lower() for c in (self.wm_class, self.id, self.short, self.command) if c}
+
+    def label(self) -> str:
+        return f"{self.name} ({self.id})"
+
+
+def _group(path: Path) -> dict[str, str]:
+    entry: dict[str, str] = {}
+    inside = False
+    for line in path.read_text(errors="replace").splitlines():
+        if line.startswith("["):
+            if inside:
+                break
+            inside = line.strip() == "[Desktop Entry]"
+        elif inside and "=" in line:
+            key, value = (s.strip() for s in line.split("=", 1))
+            if key in ENTRY_KEYS:
+                entry.setdefault(key, value)
+    return entry
+
+
+def read_entries(dirs=APP_DIRS) -> list[Entry]:
+    """The apps a user can start: later directories override earlier ones, as XDG gives the user's entries precedence."""
+    found: dict[str, Entry | None] = {}
+    for directory, _flatpak in dirs:
+        if not Path(directory).is_dir():
+            continue
+        for path in sorted(Path(directory).rglob("*.desktop")):
+            entry_id = str(path.relative_to(directory)).replace("/", "-").removesuffix(".desktop")
+            try:
+                e = _group(path)
+            except OSError:  # a dangling export symlink
+                continue
+            try_exec = e.get("TryExec")
+            usable = (e.get("Type") == "Application" and e.get("Name") and e.get("Exec") and e.get("Hidden") != "true"
+                      and e.get("NoDisplay") != "true"
+                      and (not try_exec or shutil.which(try_exec) or os.path.isfile(try_exec)))
+            found[entry_id] = Entry(
+                entry_id, e["Name"], e.get("GenericName", ""), e["Exec"], e.get("StartupWMClass", ""),
+                tuple(c for c in e.get("Categories", "").split(";") if c), e.get("Terminal") == "true") if usable else None
+    return [e for e in found.values() if e]
+
+
+def tight(text: str) -> str:
+    """Lower case, with everything but letters and digits gone: "Google-Chrome" and "google chrome" are one name."""
+    return re.sub(r"[^a-z0-9]+", "", text.lower())
+
+
+def close(a: str, b: str) -> float:
+    """How alike two tight names are, 0 when they differ too much in length or first letter to be one name."""
+    if not a or not b or a[0] != b[0] or abs(len(a) - len(b)) > max(2, 0.4 * min(len(a), len(b))):
+        return 0.0
+    return difflib.SequenceMatcher(None, a, b).ratio()
+
+
+def find(entries: list[Entry], said: str) -> tuple[list[Entry], str]:
+    """The entries `said` names, from the first rule that finds any, and how: id, name, generic, part or close."""
+    wanted = said.strip().lower()
+    key = tight(said)
+    if not key:
+        return [], ""
+    tiers = (
+        ("id", lambda e: wanted in (e.id.lower(), e.id.lower() + ".desktop")),
+        ("name", lambda e: key in {tight(e.name), tight(e.command), tight(e.short), tight(e.wm_class)} - {""}),
+        ("generic", lambda e: key == tight(e.generic)),
+        ("part", lambda e: len(key) >= 3 and any(key in tight(n) for n in (e.name, e.generic, e.command, e.short, e.wm_class))),
+    )
+    for how, test in tiers:
+        if hits := [e for e in entries if test(e)]:
+            return hits, how
+    scored = [(max(close(key, tight(n)) for n in (e.name, e.command, e.short, e.wm_class)), e) for e in entries]
+    scored = [(s, e) for s, e in scored if s >= FUZZY]
+    if scored:
+        best = max(s for s, _ in scored)
+        return [e for s, e in scored if s >= best - 0.05], "close"
+    return [], ""
+
+
+def is_terminal(e: Entry) -> bool:
+    return e.terminal or "TerminalEmulator" in e.categories or bool(e.classes & TERMINALS)
+
+
+def exec_line(e: Entry) -> str | None:
+    """The entry's own Exec line without field codes and flatpak's file-forwarding marks, as one shell line."""
+    try:
+        words = shlex.split(e.exec)
+    except ValueError:
+        return None
+    words = [FIELD_CODE.sub("", w).replace("%%", "%") for w in words if w not in ("@@", "@@u")]
+    words = [w for w in words if w]
+    if not words or words[0].startswith("["):  # Hyprland would read a leading [..] as window rules
+        return None
+    return shlex.join(words)
+
+
+def _run(argv: list[str]) -> tuple[int, str]:
+    try:
+        done = subprocess.run(argv, capture_output=True, text=True, timeout=10, start_new_session=True,
+                              stdin=subprocess.DEVNULL)
+    except FileNotFoundError:
+        return 127, f"{argv[0]} is not installed"
+    except subprocess.TimeoutExpired:
+        return 124, f"{argv[0]} did not return"
+    return done.returncode, (done.stderr or done.stdout).strip()
+
+
+def _hypr(command: str):
+    from . import hyprland
+
+    return hyprland.ask(command)
+
+
+def describe(c: dict, shown: set[str], newest: str = "") -> str:
+    """One window as the desk lists it: class, title, workspace and where it is."""
+    title = c.get("title", "")
+    title = title[:40] + "…" if len(title) > 40 else title
+    tags = [tag for tag, on in (("newest", newest and c.get("address") == newest), ("focused", c.get("focusHistoryID") == 0),
+                                ("on screen", c["workspace"]["name"] in shown)) if on]
+    return f'{c.get("class", "")} "{title}" on {c["workspace"]["name"]}' + (f" ({', '.join(tags)})" if tags else "")
+
+
+class Apps:
+    """Open and focus. Every outside effect is a parameter, so tests start nothing: `clients`, `monitors` and `active` read
+    Hyprland, `spawn` and `dispatch` run a command (argv list, no shell) and return (exit code, message)."""
+
+    def __init__(self, protected=(), dirs=APP_DIRS, clients: Callable[[], list[dict]] | None = None,
+                 monitors: Callable[[], list[dict]] | None = None, active: Callable[[], dict] | None = None,
+                 spawn=_run, dispatch=_run, wait_s: float = 8.0, poll_s: float = 0.1):
+        self.protected = {p.lower() for p in protected}
+        self.dirs = dirs
+        self.clients = clients or (lambda: _hypr("j/clients"))
+        self.monitors = monitors or (lambda: _hypr("j/monitors"))
+        self.active = active or (lambda: _hypr("j/activewindow"))
+        self.spawn, self.dispatch = spawn, dispatch
+        self.wait_s, self.poll_s = wait_s, poll_s
+
+    # ---- open
+
+    async def open(self, said: str, live: bool = True, alive: Callable[[], bool] = lambda: True) -> Outcome:
+        entries = await asyncio.to_thread(read_entries, self.dirs)
+        hits, how = find(entries, said)
+        hits = [e for e in hits if not is_terminal(e)] or hits  # a list of choices leaves out what cannot be opened
+        if not hits:
+            return Outcome(f'no installed app matches "{said}": nothing was started')
+        if len(hits) > 1:
+            names = "; ".join(e.label() for e in hits)
+            return Outcome(f'several apps match "{said}": {names}. Nothing was started: say open "<id>" for one of them')
+        (e,) = hits
+        if e.classes & self.protected:
+            return Outcome(f"{e.label()} is a protected app: {APP_NAME} does not open it")
+        if is_terminal(e):
+            return Outcome(f"{e.label()} is a terminal: {APP_NAME} does not open one, because whatever is typed next would run in it")
+        matched = f"{e.label()}" + (f', the closest to "{said}"' if how == "close" else "")
+        if not live:
+            return Outcome(note=f"dry run: would start {matched}")
+        try:
+            before = {c["address"] for c in await asyncio.to_thread(self.clients)}
+        except Exception:
+            before = None  # no way to see windows here
+        failure = await self.launch(e)
+        if failure:
+            return Outcome(f"could not start {e.label()}: {failure}")
+        if before is None:
+            return Outcome(note=f"started {matched}; {APP_NAME} cannot see windows here, so look at the screen")
+        found = await self.appeared(e, before, alive)
+        if found is None:
+            if not alive():
+                return Outcome(note=f"started {matched}; stopped waiting for its window because the user spoke")
+            return Outcome(note=f"started {matched}; no window yet after {self.wait_s:g} s: look in desk.windows")
+        return Outcome(note=f"started {matched}; its window: {found}")
+
+    async def launch(self, e: Entry) -> str:
+        """Start the app through its own entry. "" when it started, else why not."""
+        argv = ["gtk-launch", e.id]
+        code, said = await asyncio.to_thread(self.spawn, argv)
+        if code == 0:
+            return ""
+        line = exec_line(e)
+        if line is None:
+            return said or f"{argv[0]} failed"
+        code, said2 = await asyncio.to_thread(self.spawn, ["hyprctl", "dispatch", "exec", line])
+        return "" if code == 0 else (said2 or said or "the launcher failed")
+
+    async def appeared(self, e: Entry, before: set[str], alive: Callable[[], bool]) -> str | None:
+        """The window the app opened, described, once it is on the desk; None when none came in time."""
+        start = time.monotonic()
+        stranger = None
+        while True:
+            try:
+                clients = await asyncio.to_thread(self.clients)
+                shown = {m["activeWorkspace"]["name"] for m in await asyncio.to_thread(self.monitors)}
+            except Exception:
+                return None
+            new = [c for c in clients if c.get("mapped", True) and c.get("address") not in before
+                   and not c.get("class", "").startswith("do-it-")]
+            new.sort(key=lambda c: int(c.get("stableId", "0") or "0", 16))
+            ours = [c for c in new if c.get("class", "").lower() in e.classes]
+            if ours:
+                return describe(ours[-1], shown, ours[-1]["address"])
+            if new:
+                stranger = stranger or time.monotonic()
+                if time.monotonic() - stranger >= GRACE_S:
+                    return describe(new[-1], shown, new[-1]["address"])
+            if not alive() or time.monotonic() - start >= self.wait_s:
+                return None
+            await asyncio.sleep(self.poll_s)
+
+    # ---- focus
+
+    async def focus(self, said: str, live: bool = True, alive: Callable[[], bool] = lambda: True) -> Outcome:
+        try:
+            clients, monitors = await asyncio.to_thread(lambda: (self.clients(), self.monitors()))
+        except Exception as exc:
+            return Outcome(f"focus needs Hyprland, which cannot be read here ({exc})")
+        windows = [c for c in clients if c.get("mapped", True) and not c.get("class", "").startswith("do-it-")]
+        entries = await asyncio.to_thread(read_entries, self.dirs)
+        hits = self.windows_named(windows, entries, said)
+        if not hits:
+            return Outcome(f'no window matches "{said}": it may not be open (open "{said}" starts it)')
+        hits.sort(key=lambda c: c.get("focusHistoryID", 0))
+        top = hits[0]
+        if top.get("class", "").lower() in self.protected:
+            return Outcome(f'{top.get("class", "")} is a protected app: {APP_NAME} does not bring it forward')
+        if not ADDRESS.fullmatch(top.get("address", "")):
+            return Outcome(f'the desk gave {top.get("class", "")} an address {APP_NAME} will not use')
+        shown = {m["activeWorkspace"]["name"] for m in monitors}
+        where = describe(top, shown)
+        also = f" ({len(hits)} windows match; the most recently focused)" if len(hits) > 1 else ""
+        if not live:
+            return Outcome(note=f"dry run: would raise {where}{also}")
+        try:
+            already = (await asyncio.to_thread(self.active)).get("address") == top["address"]
+        except Exception:
+            already = False
+        if already:
+            return Outcome(note=f"{where} is already in front")
+        code, said_back = await asyncio.to_thread(self.dispatch, ["hyprctl", "dispatch", "focuswindow", f"address:{top['address']}"])
+        if code != 0 or said_back.strip().lower() not in ("", "ok"):
+            return Outcome(f"Hyprland would not raise {where}: {said_back or 'no answer'}")
+        return Outcome(note=f"raised {where}{also}")
+
+    @staticmethod
+    def windows_named(windows: list[dict], entries: list[Entry], said: str) -> list[dict]:
+        """The windows `said` names, from the first rule that finds any: the class (or an app's class, by its name), the
+        whole title, part of a class or title, then a close spelling of a class."""
+        key = tight(said)
+        if not key:
+            return []
+        apps, _ = find(entries, said)
+        known = {c for e in apps for c in e.classes}
+        classes = lambda c: {tight(c.get("class", "")), tight(c.get("class", "").rsplit(".", 1)[-1]), tight(c.get("initialClass", ""))} - {""}  # noqa: E731
+        tiers = (
+            lambda c: key in classes(c) or bool({k.lower() for k in known} & {c.get("class", "").lower(), c.get("initialClass", "").lower()}),
+            lambda c: key == tight(c.get("title", "")),
+            lambda c: len(key) >= 3 and (any(key in k for k in classes(c)) or key in tight(c.get("title", ""))),
+            lambda c: any(close(key, k) >= FUZZY for k in classes(c)),
+        )
+        for test in tiers:
+            if hits := [c for c in windows if test(c)]:
+                return hits
+        return []

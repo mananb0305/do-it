@@ -1,0 +1,157 @@
+"""`do-it doctor` checks for Linux. Nothing here opens a portal dialog,
+captures the screen or posts input: it only looks at what is installed and
+reachable."""
+from __future__ import annotations
+
+import shutil
+
+from . import desktop, session_type
+from .app.state import APP_NAME
+
+INPUT_GROUP_FIX = (
+    "add yourself to the input group: sudo usermod -aG input $USER, then log out and back in. "
+    "(Members of that group can read every keyboard and mouse, so this is a real trust decision.)"
+)
+
+
+def _capture_row(kind: str) -> tuple[str, str, str]:
+    if kind == "x11":
+        try:
+            import mss  # noqa: F401
+
+            return ("Screen capture", "ok", "mss (X11)")
+        except Exception as exc:
+            return ("Screen capture", "MISSING", f"mss: {exc}")
+    if kind != "wayland":
+        return ("Screen capture", "MISSING", "no graphical session")
+    from .capture import pipewire_plugin_available
+    from .portal import screencast_info
+
+    if screencast_info() and pipewire_plugin_available():
+        return ("Screen capture", "ok", "pipewire stream (ScreenCast portal)")
+    for tool in ("spectacle", "grim", "gnome-screenshot"):
+        if shutil.which(tool):
+            return ("Screen capture", "ok", f"{tool} (one screenshot per frame)")
+    return ("Screen capture", "MISSING", "no ScreenCast stream and no screenshot tool")
+
+
+def _input_row(kind: str) -> tuple[str, str, str]:
+    if kind == "x11":
+        try:
+            from Xlib import display
+
+            d = display.Display()
+            ok = d.has_extension("XTEST")
+            d.close()
+            return ("Input control", "ok" if ok else "MISSING", "XTEST" if ok else "X server lacks XTEST")
+        except Exception as exc:
+            return ("Input control", "MISSING", f"X11: {exc}")
+    if kind != "wayland":
+        return ("Input control", "MISSING", "no graphical session")
+    if desktop() == "hyprland":
+        from .wlvirtual import available_globals
+
+        need = {"zwlr_virtual_pointer_manager_v1", "zwp_virtual_keyboard_manager_v1"}
+        missing = need - available_globals()
+        if missing:
+            return ("Input control", "MISSING", "Hyprland lacks " + ", ".join(sorted(missing)))
+        return ("Input control", "ok", "Hyprland virtual pointer and keyboard (no dialog)")
+    from .portal import DEVICE_KEYBOARD, DEVICE_POINTER, remote_desktop_info
+
+    info = remote_desktop_info()
+    types = int(info.get("AvailableDeviceTypes", 0))
+    if info and types & DEVICE_KEYBOARD and types & DEVICE_POINTER:
+        once = "asks once" if int(info.get("version", 1)) >= 2 else "asks every run"
+        return ("Input control", "ok", f"RemoteDesktop portal v{info.get('version', 1)} ({once})")
+    return ("Input control", "MISSING", "no RemoteDesktop portal with keyboard and pointer")
+
+
+def _monitor_row(kind: str) -> tuple[str, str, str]:
+    from .monitor import input_devices
+
+    readable, unreadable = input_devices()
+    if readable:
+        return ("Input monitor", "ok", f"evdev, {len(readable)} devices: Esc x2, a key or click takes over")
+    if kind == "x11":
+        return ("Input monitor", "ok", "XRecord (X11): Esc x2, a key or click takes over")
+    why = f"{len(unreadable)} devices, none readable" if unreadable else "no input devices found"
+    return ("Input monitor", "MISSING", why)
+
+
+def _a11y_row() -> tuple[str, str, str]:
+    from .atspi import status
+
+    up, apps = status()
+    if not up:
+        return ("Accessibility", "MISSING", "AT-SPI bus not reachable")
+    return ("Accessibility", "ok", f"AT-SPI, {apps} app(s) publish their controls")
+
+
+def _mic_row() -> tuple[str, str, str]:
+    try:
+        import sounddevice as sd
+
+        sd.query_devices(kind="input")
+        return ("Microphone", "ok", "--voice")
+    except ImportError:
+        return ("Microphone", "not installed", "--voice (pip install -e '.[voice]')")
+    except Exception as exc:
+        return ("Microphone", f"unknown ({type(exc).__name__})", "--voice")
+
+
+def checks() -> list[tuple[str, str, str]]:
+    kind = session_type()
+    rows = [("Session", kind, desktop() or "")]
+    for fn in (_capture_row, _input_row, _monitor_row):
+        try:
+            rows.append(fn(kind))
+        except Exception as exc:
+            rows.append((fn.__name__.strip("_").replace("_row", "").title(), f"ERROR {exc}", ""))
+    rows.append(_a11y_row())
+    rows.append(_mic_row())
+    return rows
+
+
+def fix_for(name: str, kind: str | None = None) -> str | None:
+    """Plain-word fix for a check that is not ok."""
+    kind = kind or session_type()
+    if name == "Screen capture":
+        if kind == "unknown":
+            return f"No graphical session: run {APP_NAME} from a terminal inside your desktop, not over ssh."
+        return (f"{APP_NAME} cannot see the screen. For a fast stream install the PipeWire GStreamer plugin "
+                "(Arch: sudo pacman -S gst-plugin-pipewire, Debian/Ubuntu: sudo apt install gstreamer1.0-pipewire, "
+                "Fedora: sudo dnf install pipewire-gstreamer), or a screenshot tool: spectacle (KDE), "
+                "grim (sway, Hyprland) or gnome-screenshot.")
+    if name == "Input control":
+        if kind == "wayland":
+            return ("Live mode cannot click or type: your desktop has no RemoteDesktop portal. Install "
+                    "xdg-desktop-portal and your desktop's backend (xdg-desktop-portal-kde or -gnome). "
+                    "Hyprland works through its virtual pointer and keyboard; other wlroots compositors (sway) "
+                    "do not offer a way in yet, so use an X11 session there.")
+        return "Live mode cannot click or type: the X server has no XTEST extension."
+    if name == "Input monitor":
+        return f"Esc twice (the stop key) and stop-on-touch do not work, so --live refuses to start. To fix, {INPUT_GROUP_FIX}"
+    if name == "Accessibility":
+        return (f"AT-SPI is not running, so {APP_NAME} only reads the screen from pixels. Install at-spi2-core "
+                "and log in again.")
+    return None
+
+
+def notes(rows: list[tuple[str, str, str]]) -> list[str]:
+    out = []
+    by = {name: (status, why) for name, status, why in rows}
+    cap = by.get("Screen capture", ("", ""))
+    if cap[0] == "ok" and "one screenshot per frame" in cap[1]:
+        out.append("Capture runs a screenshot tool per frame (about 0.5 s each). For a continuous stream "
+                   "install the PipeWire GStreamer plugin (Arch: gst-plugin-pipewire, Debian/Ubuntu: "
+                   "gstreamer1.0-pipewire, Fedora: pipewire-gstreamer).")
+    a11y = by.get("Accessibility", ("", ""))
+    if a11y[0] == "ok" and a11y[1].startswith("AT-SPI, 0 app"):
+        out.append(f"No app publishes its controls over AT-SPI, so {APP_NAME} works from pixels only. To turn "
+                   "accessibility on: busctl --user set-property org.a11y.Bus /org/a11y/bus org.a11y.Status "
+                   "IsEnabled b true, then restart your apps (GNOME: gsettings set "
+                   "org.gnome.desktop.interface toolkit-accessibility true).")
+    if by.get("Input control", ("", ""))[1].startswith("RemoteDesktop"):
+        out.append("The first --live run on Wayland shows your desktop's screen-sharing and remote-control "
+                   "dialog. Allow it once; the grant is remembered until you revoke it.")
+    return out

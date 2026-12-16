@@ -1,0 +1,227 @@
+"""Do It MCP tools. Input goes live through the desktop app, or through `do-it mcp --live`."""
+
+import asyncio
+import hmac
+import json
+import os
+from contextlib import asynccontextmanager
+from typing import Literal
+
+from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.server import Settings
+from mcp.types import ImageContent, TextContent
+from starlette.responses import Response
+from pydantic import BaseModel, Field
+
+from ..config import load_config
+from ..server import Session, socket_path
+
+Mode = Literal["dry-run", "background", "drive"]
+
+
+class LocalHTTP(FastMCP):
+    def streamable_http_app(self, token=None):
+        token = token or os.environ.get("DO_IT_MCP_TOKEN", "")
+        if len(token) < 32 or not token.isascii() or not token.isprintable() or " " in token:
+            raise ValueError("Set DO_IT_MCP_TOKEN to a random token (32+ printable ASCII characters, no spaces)")
+        expected = ("Bearer " + token).encode()
+        app = super().streamable_http_app()
+
+        def authenticate(next_app):
+            async def handle(scope, receive, send):
+                if scope["type"] == "http":
+                    values = [v for k, v in scope["headers"] if k.lower() == b"authorization"]
+                    if len(values) != 1 or not hmac.compare_digest(values[0], expected):
+                        return await Response(status_code=401, headers={"WWW-Authenticate": "Bearer"})(scope, receive, send)
+                await next_app(scope, receive, send)
+            return handle
+
+        app.add_middleware(authenticate)
+        return app
+
+
+class Decision(BaseModel):
+    name: str
+    kind: Literal["predicate", "choice", "score"]
+    instructions: str
+    options: list[str] | None = None
+    levels: int | None = Field(None, ge=2, le=10)
+
+
+class Bridge:
+    def __init__(self, drive=False, session=None):
+        self.drive = drive
+        self.local = session
+
+    async def close(self):
+        if self.local:
+            await self.local.close()
+            self.local = None
+
+    async def call(self, op, **args):
+        path = socket_path(int(os.getenv("DO_IT_PORT", "8765")))
+        try:
+            if self.drive:
+                raise FileNotFoundError  # --live drives this machine itself
+            reader, writer = await asyncio.open_unix_connection(path, limit=16 << 20)
+        except (FileNotFoundError, ConnectionRefusedError):
+            pass
+        else:
+            try:
+                writer.write(json.dumps(dict(op=op, **args)).encode() + b"\n")
+                await writer.drain()
+                response = json.loads(await reader.readline())
+            finally:
+                writer.close()
+            if "error" in response:
+                raise ValueError(response["error"])
+            if "value" in response:
+                await self.close()
+                return response["value"]
+        if not self.local:
+            self.local = Session(load_config(), drive=self.drive)
+        return await self.local.call(op, **args)
+
+
+def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
+    bridge = bridge or Bridge()
+
+    @asynccontextmanager
+    async def lifespan(server):
+        try:
+            yield {}
+        finally:
+            await bridge.close()
+
+    # Resolve the SDK lifespan forward reference before settings validation.
+    Settings.model_rebuild()
+    server = LocalHTTP if http else FastMCP
+    m = server(
+        "do-it",
+        host=host,
+        port=port,
+        stateless_http=http,
+        lifespan=None if http else lifespan,
+    )
+
+    def screen(data, **extra):
+        jpeg = data.pop("jpeg")
+        if jpeg is None:  # the same picture as the model's last look: words instead of it
+            note = data.pop("screen")
+            return [TextContent(type="text", text=json.dumps({**extra, **data})), TextContent(type="text", text=note)]
+        return [
+            TextContent(type="text", text=json.dumps({**extra, **data})),
+            ImageContent(type="image", data=jpeg, mimeType="image/jpeg"),
+        ]
+
+    @m.tool()
+    async def do_it_observe():
+        """Return the latest JPEG, frame sequence, mode, label and task states.
+        On Hyprland also `desk`: what is on screen, every window with its workspace (most recently focused
+        first, the newest app marked) and the user's keys for reaching workspaces and windows.
+        Only needed at the start: do_it_act already returns the screen. While a reflex runs, waits up to 50 s for
+        it to end."""
+        return screen(await bridge.call("observe"))
+
+    @m.tool()
+    async def do_it_run_task(
+        text: str,
+        mode: Mode = "dry-run",
+        provider: str | None = None,
+        decider: str | None = None,
+    ) -> dict:
+        """Start a task. Poll do_it_task_status with task_id. Drive needs the app's consent or `do-it mcp --live`."""
+        return await bridge.call(
+            "run_task", text=text, mode=mode, provider=provider, decider=decider
+        )
+
+    @m.tool()
+    async def do_it_task_status(id: int) -> dict:
+        """Look up one task by numeric ID, including notes and completion state."""
+        return await bridge.call("task_status", id=id)
+
+    @m.tool()
+    async def do_it_tasks() -> list[dict]:
+        """List this session's active, queued, done and stopped tasks."""
+        return await bridge.call("tasks")
+
+    @m.tool()
+    async def do_it_act(lines: list[str]):
+        """Run validated command lines in order through safety in the current mode. Coordinates are JPEG pixels.
+        Lines: move X Y | click X Y [left|right|middle] [x2|x3] ["what it is"] | double X Y ["what it is"] | drag X1 Y1 X2 Y2 ["what it ends on"] |
+        scroll X Y DX DY (DY > 0 scrolls down, in pixels) | type "text" | press KEY[+KEY] | hold KEY | release KEY |
+        wait MS | open "app" | focus "app or window title". A batch with a line that is not one of these runs nothing.
+        open "app" starts an installed app by its name, command or desktop id, in one step with no typing; it returns the new
+        window, or the apps that match when several do (and starts none). focus "..." raises a window of the desk (the most
+        recently focused if several match) and switches to its workspace. Prefer them to typing into a launcher or pressing
+        workspace keys. Neither works on a protected app, and open never starts a terminal.
+        Say what a click or drag hits, e.g. click 640 410 "Send": in a mail, chat, checkout or feed window one without
+        it is refused. In mail, chat and checkout windows click each field instead of tabbing to it. Held keys and hold mouse are judged like the click or key they make. Acts that send, delete,
+        pay or post stop at their target and wait for the user's yes on the screen; nothing you can call answers for them, and no answer in time is a no. The result says why.
+        Drawing lines show the user something and never act: point X Y "label" | circle X Y R |
+        arrow X1 Y1 X2 Y2 | highlight X Y W H | text "large text" | color NAME|#rrggbb (for what is drawn next) |
+        clear.
+        Returns each line's result, the screen and the desk once it settles (up to 2 s), so do not observe after
+        acting. `reaction.first_change_ms` is how soon after the batch the screen first changed, null if nothing
+        visibly moved.
+        Be fast: put every step whose outcome you can predict in one call, e.g.
+        ["press cmd", 'type "firefox"', "press enter", "wait 1500", "press ctrl+l", 'type "weather"', "press enter"].
+        Look again only where the screen decides the next step.
+        For one step repeated on things that look alike, or one key when something is true, hand Do It a standing
+        order as the last line: it watches the screen and acts without a turn of yours in between.
+        reflex click like X Y ["what it is"] for N s: clicks each new thing that looks like the example at X Y on the
+        last screen you got (colour, size), in that window, once each. An order that would send, delete, pay or post
+        is refused, never asked about: a repeated send is never wanted. Options: fastest (the pointer jumps; only when the user wants
+        speed), N times, in X Y W H (only there), on SEQ (an earlier frame, up to 10 s old).
+        reflex press up,right when settles at X Y [in X Y W H] for N s: the keys in turn, each once that place has changed and settled.
+        Add fastest to press again at the first change, for a game that takes keys while it animates.
+        reflex press up,down,left,right when heard at X Y for N s: each of those words the user says is pressed as they
+        say it, and never reaches you. A stop word or a sentence ends it and reaches you. Needs the hands-free mic in
+        Claude mode; otherwise it is refused.
+        reflex press space when judged "both people are smiling" in X Y W H for N s: a vision model checks that box against
+        the quoted words (only a condition, never an instruction), at most 1.5 times a second and once it has changed.
+        On yes it presses the key once and ends. Needs the user's Gemini key.
+        At most 300 s. It ends by itself when its time or count is up, focus moves, or the user steps in, and unless it
+        is judged when nothing new shows for 10 s or most of the screen changes. `reflex` in the result says what it did; while it says running, call
+        do_it_observe, which waits for it."""
+        results = await bridge.call("act", lines=lines)
+        return screen(await bridge.call("observe", settle=True), results=results)
+
+    @m.tool()
+    async def do_it_decide(questions: list[Decision]) -> list[dict]:
+        """Ask predicate, choice (options) or score (levels) questions about the screen without acting."""
+        return await bridge.call(
+            "decide", questions=[q.model_dump() for q in questions]
+        )
+
+    @m.tool()
+    async def do_it_stop() -> dict:
+        """Cancel the current task and pending commands. A fresh frame is required to resume."""
+        return await bridge.call("stop")
+
+    @m.tool()
+    async def do_it_set_mode(mode: Mode) -> dict:
+        """Select a supported input mode while idle. Only the app or `do-it mcp --live` grants drive."""
+        return await bridge.call("set_mode", mode=mode)
+
+    return m
+
+
+def run(http, live=False):
+    if live and http:
+        raise ValueError("--live works over stdio only")
+    if not http:
+        return build(Bridge(drive=live)).run()
+    host, port = http.rsplit(":", 1)
+    if host != "127.0.0.1":
+        raise ValueError("MCP HTTP requires 127.0.0.1")
+
+    async def serve_http():
+        # A shared local brain must survive individual stateless HTTP requests.
+        bridge = Bridge()
+        try:
+            await build(bridge, host, int(port), http=True).run_streamable_http_async()
+        finally:
+            await bridge.close()
+
+    asyncio.run(serve_http())

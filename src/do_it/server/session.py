@@ -1,0 +1,1016 @@
+"""One app, one task store and at most one acting turn at a time."""
+
+import asyncio
+import json
+import logging
+import math
+import struct
+import sys
+import time
+import uuid
+from dataclasses import asdict, replace
+from io import BytesIO
+from pathlib import Path
+
+from PIL import Image
+
+from ..act.events import DryRunBackend
+from ..act.mapping import Mapping
+from ..act.port import InputPort
+from ..audio.stt import make_stt
+from ..brain import BrainConfig
+from ..capture.feed import settle
+from ..capture.ring import FrameRing
+from ..clock import SessionClock, stamp
+from ..commands import POINTER, SHOW_VERBS, Command, parse_line
+from ..control import Asked, Authority, Cause, Expire, Fx, Grant, Interrupt, Phase, Refused, Release, Source, refusal
+from ..decide import Question, get_decider, judge_decider
+from ..ink import Ink
+from ..island.board import IslandBoard
+from ..news import IslandFacts, Planned, plain
+from ..providers import get_provider
+from ..reflex import judged
+from ..reflex.run import Running
+from ..safety import rules
+from ..safety.review import family_of
+from ..safety.safeguard import Record, Safeguard
+from ..safety.scope import pointed_at
+from ..tasks import TaskStore
+from ..types import Frame
+from . import effect
+from .confirm import Asker
+from .dispatch import DryRunOnly, SessionBrain, WireGate, WireSink, scripted
+
+HEADER = struct.Struct(">BdI")
+REMOTE_SETTLE_QUIET_S = 0.3
+REMOTE_SETTLE_MAX_S = 2.0
+# The first frame can wait on the desktop's screen-share dialog.
+FIRST_FRAME_S = 60.0
+# Claude Code drops a tool call that is silent for 300 s, and an HTTP client may give up after 60.
+REFLEX_REPLY_S = 50.0
+REFLEX_BUSY = "busy: the reflex is still running; observe waits for it to end"
+MODES = {"dry-run", "background", "drive"}
+log = logging.getLogger(__name__)
+
+
+def pointer_target(lines):
+    for line in reversed(lines):
+        cmd = parse_line(line)
+        if isinstance(cmd, Command) and cmd.verb in POINTER:
+            a = cmd.args
+            return (a["x2"], a["y2"]) if "x2" in a else (a["x"], a["y"])
+    return None
+
+
+class Session:
+    def __init__(self, cfg, ws=None, drive=False, app=False):
+        self.ws = ws
+        self.local = ws is None
+        # `do-it mcp --live`: this local session clicks and types on this machine.
+        self.drive = drive and self.local
+        self.app = app
+        self.input = None
+        self.windows = None  # point -> the window there (linux.hyprland.window_at), once the desk is known
+        self.cursor = None  # () -> where the real pointer is (linux.hyprland.cursor_at), once the desk is known
+        self.press_at = None  # a model's plain click pressed without the pointer (linux.atspi.press_at), on Hyprland
+        self.monitor = None
+        self.on_kill = None
+        self.cfg = cfg
+        self.id = "s_" + uuid.uuid4().hex
+        self.clock = SessionClock()
+        self.port = InputPort(DryRunBackend(), clock=self.clock, live=False)
+        self.port.focused = lambda: self.where(None)
+        self.authority = Authority(self.port)
+        self.asker = Asker(self.authority, cfg.confirm_timeout_s)
+        self.safeguard = Safeguard(cfg, Record(Path(cfg.data_dir) / "actions.log"))
+        try:
+            self.authority.subscribe(self.on_transition, asyncio.get_running_loop())
+        except RuntimeError:
+            pass
+        self.ring = FrameRing(cfg.ring_size)
+        self.tasks = TaskStore()
+        self.mode = "dry-run"
+        self.modes = {"dry-run"}
+        self.consent = False
+        self.serial = 0
+        self.pending = {}
+        self.audio = bytearray()
+        self.job = None
+        self.running = None  # the brain of the batch that is acting
+        self._apps = None
+        self.capturing = asyncio.Lock()  # one start of the capture, whoever asks first
+        self.current = None
+        self.reflex: Running | None = None
+        self._hands_free = False
+        self.spoke = False  # the user said something since this batch was granted
+        self.tabbed: set[str] = set()  # windows where Do It pressed Tab since its last click or typed text there
+        self.shown_seq = None
+        self.stopping = False
+        self.stopped = set()
+        self.state = {}
+        self.held = set()
+        self.status = "Listening"
+        self.fresh_after = None
+        self.acted_t = None  # session time the last `act` finished
+        self.effect_t = None  # session time the batch's last line began to be watched for its effect, if it was
+        self.tried = set()  # (signature, window) of act lines that changed nothing on screen in this request
+        self.looked = None  # the last screen the model got as a picture in this request
+        self.acted_near = None
+        self.capture = None
+        self.transcription = None
+        self.display = 0
+        self.live = None
+        # Set from session.create when the client limits itself to one app
+        # (frames masked and cropped to its windows). The pointer lane needs
+        # it: it must never see the whole display.
+        self.target_app = None
+        self.last_error = None
+        self.capabilities = set()
+        if self.drive:
+            self.mode = "drive"
+            self.modes = {"dry-run", "drive"}
+            self.consent = True
+        self.acted = []  # (t, verb, line) for every acknowledged mutating command
+        self.ink: Ink | None = None
+        self.island = IslandBoard()  # where our own surfaces are; Host swaps in the app's, whose island writes it
+        self.tell = None  # the app's news channel (news.Tell), set by Host; None outside the app
+        self.planned: tuple[str, ...] = ()  # the batch acting now, in plain words, for island_facts
+        self.media_seq = 0
+        self.telemetry = None  # also set by the bench for planner runs
+        if getattr(cfg, "log_sessions", False):
+            from ..telemetry import Telemetry
+
+            self.telemetry = Telemetry(cfg.runs_dir, self.clock, session_id=self.id)
+
+    async def emit(self, kind, **data):
+        if self.ws is not None:
+            await self.ws.send(
+                json.dumps(
+                    dict(
+                        type=kind,
+                        id="evt_" + uuid.uuid4().hex,
+                        session=self.id,
+                        ts=self.clock.now(),
+                        data=data,
+                    ),
+                    allow_nan=False,
+                )
+            )
+
+    async def emit_media(self, kind, payload):
+        """Binary frame to the client (kind 3 = agent voice, PCM16 24 kHz)."""
+        if self.ws is not None and payload:
+            self.media_seq += 1
+            await self.ws.send(HEADER.pack(kind, self.clock.now(), self.media_seq) + payload)
+
+    async def label(self, value):
+        if value in ("Paused", "Listening"):
+            self.held.clear()
+        if value != self.status:
+            self.status = value
+            await self.emit("computer.label.updated", label=value)
+
+    async def request(self, key, kind, timeout, **data):
+        future = self.pending[key] = asyncio.get_running_loop().create_future()
+        try:
+            await self.emit(kind, **data)
+            return await asyncio.wait_for(future, timeout)
+        except TimeoutError:
+            return None
+        finally:
+            self.pending.pop(key, None)
+
+    def resolve(self, key, value):
+        future = self.pending.get(key)
+        if future and not future.done():
+            future.set_result(value)
+
+    def validate_mode(self, mode):
+        st = self.authority.state
+        if st.phase is Phase.STOPPED:
+            how = st.cause.source.value if st.cause else "Esc twice"
+            raise ValueError(f"stopped with {how}: {refusal(st)}")
+        if mode not in MODES or mode not in self.modes:
+            raise ValueError("mode unavailable on this client")
+        if mode == "drive" and not self.consent:
+            raise ValueError("drive requires explicit app consent")
+
+    def scripted_ok(self, mode):
+        """May a scripted model (fake:) send input in `mode`? Dry-run always.
+        Otherwise only background mode for a client that limits capture and
+        input to one declared app (`target_app`, e.g. FixtureApp in tests
+        and benches): events then go to that app's pid and nowhere else."""
+        return mode == "dry-run" or (mode == "background" and bool(self.target_app) and not self.local)
+
+    async def create(self, data):
+        modes = data.get("modes", [])
+        displays = data.get("displays", [])
+        if not isinstance(modes, list) or not isinstance(displays, list):
+            raise ValueError("invalid session capabilities")
+        if displays and (type(displays[0]["id"]) is not int or not 0 <= displays[0]["id"] <= 0xFFFFFFFF):
+            raise ValueError("invalid display")
+        self.modes = MODES.intersection(modes) | {"dry-run"}
+        self.consent = data.get("drive_consent") is True
+        self.mode = data.get("mode", "dry-run")
+        self.validate_mode(self.mode)
+        if data.get("displays"):
+            self.display = data["displays"][0]["id"]
+        self.capabilities = {c for c in data.get("capabilities", []) if isinstance(c, str)}
+        target = data.get("target_app")
+        if target is not None and not (isinstance(target, str) and len(target) <= 256 and target.isprintable()):
+            raise ValueError("invalid target_app")
+        self.target_app = target if isinstance(target, str) and target.strip() else None
+        await self.emit(
+            "session.created",
+            session=self.id,
+            brain="do-it/0.2",
+            provider=self.cfg.provider,
+            decider=self.cfg.decider,
+        )
+        await self.emit("computer.label.updated", label=self.status)
+
+    def media(self, msg):
+        kind, ts, seq = HEADER.unpack_from(msg)
+        if not math.isfinite(ts) or ts < 0:
+            raise ValueError('invalid timestamp')
+        payload = msg[HEADER.size :]
+        if kind == 2 and self.live is not None:
+            if len(payload) % 2:
+                raise ValueError("invalid PCM16")
+            self.live.feed_audio(payload)
+            return
+        if kind == 2:
+            if len(payload) % 2 or len(self.audio) + len(payload) > 24000 * 2 * 120:
+                self.audio.clear()
+                raise ValueError("invalid or oversized PCM16")
+            self.audio.extend(payload)
+            return
+        if kind != 1 or (self.ring.newest() and seq <= self.ring.seq):
+            raise ValueError("invalid frame kind or sequence")
+        try:
+            image = Image.open(BytesIO(payload), formats=["JPEG"])
+        except Image.DecompressionBombError as exc:
+            raise ValueError("frame too large") from exc
+        with image as im:
+            if im.width * im.height > 16000000:
+                raise ValueError("frame too large")
+            im.load()
+            w, h = im.size
+        prev = self.ring.newest()
+        self.ring.push(
+            Frame(
+                payload,
+                w,
+                h,
+                self.clock.now(),
+                changed=not prev or prev.jpeg != payload,
+                meta={"client_ts": ts, "display": self.display},
+            ),
+            seq=seq,
+        )
+
+    async def listen(self, pcm):
+        try:
+            text = await make_stt(self.cfg.stt, self.cfg).transcribe(pcm, 24000)
+            if text.strip():
+                await self.start(text)
+        except Exception as exc:
+            self.last_error = f"{type(exc).__name__}: {exc}"[:300]  # local only, for logs and benches
+            await self.emit(
+                "error", code="audio", message="Cannot transcribe or start task"
+            )
+
+    async def receive(self, msg):
+        if isinstance(msg, bytes):
+            self.media(msg)
+            return
+        event = json.loads(msg)
+        d = event["data"]
+        if not isinstance(d, dict):
+            raise ValueError("invalid event data")
+        match event["type"]:
+            case "media.frame.meta":
+                if type(d["seq"]) is not int or ("display" in d and (
+                    type(d["display"]) is not int or not 0 <= d["display"] <= 0xFFFFFFFF
+                )):
+                    raise ValueError("invalid frame metadata")
+                for f in self.ring.latest(self.cfg.ring_size):
+                    if f.seq == d["seq"]:
+                        f.meta.update(
+                            {
+                                k: d[k]
+                                for k in ("display", "scale", "changed_rect", "region", "windows")
+                                if k in d
+                            }
+                        )
+            case "input.audio.end":
+                if (
+                    not self.audio
+                    or self.transcription
+                    and not self.transcription.done()
+                ):
+                    raise ValueError("missing audio or busy")
+                self.transcription = asyncio.create_task(self.listen(bytes(self.audio)))
+                self.audio.clear()
+            case "input.text.append":
+                await self.start(d["text"])
+            case "client.state":
+                held = d.get("held", [])
+                if not isinstance(held, list) or not all(isinstance(k, str) for k in held):
+                    raise ValueError("invalid held keys")
+                self.state.update(d)
+                if "drive_consent" in d:
+                    self.consent = d["drive_consent"] is True
+                    if not self.consent and self.mode == "drive":
+                        await self.stop()
+                        self.mode = "dry-run"
+            case "computer.command.results":
+                for r in d["results"]:
+                    if r["cmd_id"] == getattr(self, "cmd_id", None):
+                        self.resolve(r["cmd_id"], r)
+            case "confirm.reply":
+                if d["confirm_id"] != getattr(self, "cmd_id", None):
+                    self.resolve(d["confirm_id"], d["approved"] is True)
+            case "computer.input.nack":
+                await self.stop()
+                if d.get("scope") == "escape":
+                    await self.live_stop()  # Esc twice ends the live session too
+            case "live.start":
+                await self.live_start(d.get("provider"))
+            case "live.stop":
+                await self.live_stop()
+            case "ax.result":
+                self.resolve(d["query_id"], d)
+            case "task.activate" | "task.dismiss" | "task.finish":
+                key = int(d["task_id"])
+                if not self.tasks.get(key):
+                    raise ValueError("unknown task")
+                if self.current == key or (
+                    event["type"] == "task.activate"
+                    and self.job
+                    and not self.job.done()
+                ):
+                    await self.stop()
+                if event["type"] == "task.activate":
+                    await self.start(self.tasks.get(key).title, key=key)
+                else:
+                    self.tasks.done(key)
+                    if event["type"] == "task.dismiss":
+                        self.stopped.add(key)
+                    else:
+                        self.stopped.discard(key)
+                    await self.publish_tasks()
+            case _:
+                raise ValueError("unknown event")
+
+    def describe(self, t):
+        if t is None:
+            raise ValueError("unknown task")
+        return dict(
+            task_id=t.id,
+            title=t.title,
+            state="stopped" if t.id in self.stopped else t.status,
+            notes=self.tasks.notes(t.id),
+        )
+
+    async def publish_tasks(self):
+        for t in self.tasks.list():
+            await self.emit("task.updated", **self.describe(t))
+
+    def brain(self, provider=None, decider=None, planning=False, lease=None, by="claude"):
+        """planning=True: the provider writes the lines (a task), not the owner (`act`). `by`: the family of the model
+        whose lines these are, so the other family reviews them."""
+        cfg = self.cfg
+        decision = get_decider(decider or cfg.decider, cfg)
+        if planning:
+            by = family_of(provider or cfg.provider)
+        sink = WireSink(self, scripted=planning and scripted(provider or cfg.provider), lease=lease, actor=by)
+        if not self.local:
+            sink.held.keys = list(self.state.get("held", []))
+        b = SessionBrain(
+            provider=get_provider(provider or cfg.provider, cfg),
+            decider=decision,
+            ring=self.ring,
+            executor=sink,
+            clock=self.clock,
+            tasks=self.tasks,
+            gate=WireGate(self, sink, by),
+            printer=lambda _: None,
+            telemetry=self.telemetry,
+            config=BrainConfig(
+                dry_run=self.mode == "dry-run",
+                max_turns=cfg.max_turns,
+                max_seconds=cfg.max_seconds,
+                max_tokens=cfg.max_tokens,
+                frames_per_turn=cfg.frames_per_turn,
+                app_response_timeout_s=cfg.app_response_timeout_s,
+                coordinate_space=cfg.coordinate_space,
+                # A remote client is the macOS app; local MCP sessions drive this machine.
+                platform=sys.platform if self.local else "darwin",
+            ),
+        )
+        if self.state:
+            b.hints.append("Client state (untrusted): " + json.dumps(self.state)[:1024])
+        return b
+
+    def ordering(self) -> bool:
+        return self.reflex is not None and self.reflex.ended is None
+
+    def island_facts(self) -> IslandFacts:
+        """The island's live numbers in one read, from any thread: the batch acting now and how many of its lines are
+        over, whether a line waits on the second look, and a running standing order's count."""
+        running, reflex, steps = self.running, self.reflex, self.planned
+        ran = len(running.confirmed) if running is not None and steps else 0
+        live = reflex is not None and reflex.ended is None
+        return IslandFacts(steps, ran, self.safeguard.awaiting > 0, reflex.actions if live else None,
+                           plain(reflex.order.line) if live else "")
+
+    @property
+    def taking_words(self) -> bool:
+        return self.reflex is not None and self.reflex.listening
+
+    @property
+    def hands_free(self) -> bool:
+        """The app's hands-free mic is open in Claude mode: the only thing that can hear for a `when heard` order."""
+        return self._hands_free
+
+    @hands_free.setter
+    def hands_free(self, on: bool) -> None:
+        self._hands_free = on
+        if not on and self.taking_words:
+            self.reflex.cancel("hands-free listening was turned off")
+
+    def hear(self, text: str, began: float, language: str, tell=None) -> bool:
+        return self.reflex is not None and self.reflex.hear(text, began, language, tell)
+
+    def show(self) -> Frame | None:
+        """The newest frame, for a model to look at: it stays pinned so a reflex can point at it."""
+        f = self.ring.newest()
+        if f is not None:
+            self.ring.pin(f)
+            self.shown_seq = f.seq
+            if self.port.guard:
+                try:
+                    f.meta["desk"] = self.port.guard.desk()
+                except Exception:
+                    log.warning("could not read the desk for frame %s", f.seq, exc_info=True)
+        return f
+
+    async def arm(self, order, look, example, port, lease, actor="claude"):
+        if order.heard and not self.hands_free:
+            raise ValueError("a heard order needs the hands-free mic in Claude mode, and none is listening: "
+                             "press the keys yourself as the user says them")
+        decider = judge_decider(self.cfg) if order.judged else None
+        if order.judged and decider is None:
+            raise ValueError("waiting for a condition needs a Gemini API key: add one in settings, then ask again")
+        if self.spoke:  # said during the batch, perhaps while it waited for a yes: the order would outrun the words
+            raise ValueError("the user said something: read it before going on")
+        m = Mapping.for_frame(example)
+        if order.keys and port.live and port.guard is None:
+            raise ValueError("this desktop cannot say which window has focus, so a reflex presses no keys here")
+        desk = port.guard.desk() if port.guard else None
+        acts = [Command("press", {"keys": [k]}, k) for k in order.keys] if order.keys else [
+            Command("click", {"x": 0, "y": 0, "button": "left", "count": 1, "target": order.label}, order.line)]
+        scope = pointed_at(desk, m.to_global(*order.at), bool(order.keys), rules.refusal,
+                           example.meta.get("desk"), acts, strict=not self.safeguard.checks_off)
+        if order.within is None and scope.window:
+            order = replace(order, within=m.to_shot_box(scope.window))
+        allowed = await self.safeguard.arm(actor, order, example, scope.window, lease, port.live)
+        if self.spoke:  # said while the second model looked: the order would outrun the words
+            raise ValueError("the user said something: read it before going on")
+        judge = judged.asker(decider, asyncio.get_running_loop()) if decider else None
+        self.reflex = Running(order, look, example, self.capture.feed, port, allowed, scope, judge)
+        self.reflex.start()
+
+    def end_request(self):
+        self.safeguard.forget_words()
+        self.forget_looks()
+        reflex = self.reflex
+        if reflex:
+            reflex.cancel("the request it served is over")
+        self.authority.post(Expire())
+        self.port.give_back()  # a hover kept the user's pointer: the request is over, it goes back
+
+    def idle(self):
+        if self.ordering():
+            raise ValueError(REFLEX_BUSY)
+        if self.stopping or self.job and not self.job.done():
+            raise ValueError("busy, stop the active task first")
+
+    async def start(self, text, mode=None, provider=None, decider=None, key=None):
+        self.idle()
+        if not text.strip():
+            raise ValueError("empty task")
+        self.validate_mode(mode or self.mode)
+        # A scripted planner (fake:demo and friends) replays fixed clicks and
+        # keys without looking at the screen: never let them reach a real app.
+        if scripted(provider or self.cfg.provider) and not self.scripted_ok(mode or self.mode):
+            raise DryRunOnly()
+        previous = self.mode
+        self.mode = mode or self.mode
+        try:
+            b = self.brain(provider, decider, planning=True)
+        except Exception:
+            self.mode = previous
+            raise
+        self.safeguard.heard(text)
+        t = self.tasks.activate(key) if key else self.tasks.add(text, activate=True)
+        if self.telemetry:
+            self.telemetry.event("task_start", task_id=t.id, mode=self.mode)
+        self.stopped.discard(t.id)
+        self.current = t.id
+        self.job = asyncio.create_task(self.plan(b, t))
+        return self.describe(t)
+
+    async def first_frame(self):
+        """Wait for the first frame, giving the user time to answer the
+        screen-share dialog. A cancelled dialog is reported at once, and the
+        next call asks once more instead of failing for the rest of the session."""
+        refused = lambda: None  # noqa: E731
+        if sys.platform.startswith("linux"):
+            from ..linux import portal
+
+            refused = portal.refused
+        deadline = time.monotonic() + FIRST_FRAME_S
+        while not self.ring.newest():
+            if exc := refused():
+                portal.ask_again()
+                raise ValueError(f"no screen frame: {exc}. The dialog opens once more: pick a monitor, then call again")
+            if time.monotonic() > deadline:
+                error = self.capture and self.capture.last_error
+                raise ValueError("no screen frame" + (f": {error}" if error else ""))
+            await asyncio.sleep(0.1)
+
+    async def settled(self, since, near=None):
+        if self.capture:
+            reaction = await asyncio.to_thread(settle, self.capture.feed, self.clock.to_mono(since), near)
+            await asyncio.to_thread(self.capture.catch_up)
+            return reaction
+        deadline = time.monotonic() + REMOTE_SETTLE_MAX_S
+        while time.monotonic() < deadline:
+            f = self.ring.newest()
+            seen = max(f.t, f.meta.get("verified_t", f.t))
+            changed = self.ring.last_changed_t or f.t
+            if seen > since and seen - max(changed, since) >= REMOTE_SETTLE_QUIET_S:
+                return
+            await asyncio.sleep(0.03)
+
+    async def reflex_report(self) -> dict | None:
+        if (r := self.reflex) is None:
+            return None
+        deadline = time.monotonic() + REFLEX_REPLY_S
+        while r.ended is None and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        if r.ended is not None:
+            self.reflex = None
+            self.acted_t = self.clock.from_mono(r.last_action_mono or r.armed_mono)
+            self.acted_near = None
+        return r.report()
+
+    async def fresh(self):
+        if self.fresh_after is not None:
+            if not await self.ring.wait_for(lambda f: f.t > self.fresh_after, 5):
+                raise ValueError("waiting for a fresh frame")
+            self.fresh_after = None
+
+    async def plan(self, b, t):
+        try:
+            await self.publish_tasks()
+            await self.label("Thinking")
+            async with asyncio.timeout(self.cfg.max_seconds):
+                await self.fresh()
+                result = await b.run(t.title)
+            self.tasks.note(result.summary or result.status, t.id)
+            if result.status != "done":
+                self.stopped.add(t.id)
+                await self.emit(
+                    "error",
+                    code=result.status,
+                    message="Task ended without verification",
+                )
+        except Exception:
+            self.stopped.add(t.id)
+            await self.emit("error", code="task", message="Task failed")
+        self.tasks.done(t.id)
+        self.current = None
+        await self.publish_tasks()
+        await self.label("Listening")
+
+    # ------------------------------------------------------------- live mode
+    async def live_start(self, provider=None, name=""):
+        from ..live import LiveAgent, ProviderGrounder, Resolver, make_backend
+        from ..live.agent import live_prompt
+
+        if self.live is not None:
+            return
+        cfg = self.cfg
+        backend = make_backend(provider or cfg.live_provider, cfg, silence_ms=cfg.live_silence_ms)
+        grounder = None
+        if cfg.grounder:
+            try:
+                grounder = ProviderGrounder(cfg.grounder, cfg)
+            except Exception as exc:
+                log.warning("no grounder %s: %s", cfg.grounder, exc)
+                grounder = None
+        ax = self.ax_query if "ax.query" in self.capabilities else None
+        decider = get_decider(cfg.decider, cfg)
+        resolver = Resolver(ax, grounder, self.show, chooser=decider)
+        platform = sys.platform if self.local else "darwin"  # a remote client is the macOS app
+        profile = ""
+        if platform.startswith("linux"):
+            from ..linux.profile import desk_profile
+
+            profile = desk_profile()
+        agent = LiveAgent(self, backend, resolver, judge_decider(cfg), prompt=live_prompt(platform, profile, name))
+        try:
+            await agent.start()
+        except Exception:
+            log.exception("live session %s failed to start", backend.name)
+            await backend.close()
+            await self.emit("live.state", on=False, provider=backend.name, error="cannot start the live session")
+            raise ValueError("live session failed to start")
+        self.live = agent
+        if self.drive and self.local:
+            asyncio.ensure_future(self.safeguard.warm(family_of(backend.name)))  # the first review is not a start-up
+        self.audio.clear()
+        log.info("live on: %s, grounder %s, accessibility %s", backend.name, grounder.name if grounder else "none",
+                 "yes" if ax else "no")
+        await self.emit("live.state", on=True, provider=backend.name, fps=backend.max_fps, audio_rate=24000)
+        await self.label("Listening")
+
+    async def live_stop(self):
+        agent, self.live = self.live, None
+        if agent is not None:
+            await agent.close()
+            log.info("live off: %s", json.dumps(agent.summary()))
+            await self.emit("live.state", on=False, provider=agent.backend.name)
+
+    async def ax_query(self):
+        """Actionable elements of the session's target app (only that app when
+        one is set; the frontmost app only without a target), in frame px."""
+        key = "ax_" + uuid.uuid4().hex
+        reply = await self.request(key, "ax.query", 2.0, query_id=key)
+        if not reply:
+            return None
+        return [e for e in reply.get("elements", []) if isinstance(e, dict)]
+
+    async def live_act(self, lines):
+        """Live tool `act`: the same path as MCP act (safety gate, modes)."""
+        if self.job and not self.job.done():
+            return ["busy: a delegated task is running (task stop to cancel it)"]
+        self.validate_mode(self.mode)
+        if self.live is not None and scripted(self.live.backend.name) and not self.scripted_ok(self.mode):
+            return ["denied: " + DryRunOnly.MESSAGE]
+        await self.fresh()
+        try:
+            return await self.batch(lines, by=family_of(self.live.backend.name) if self.live else "gemini")
+        except ValueError as exc:
+            return [str(exc)]
+        finally:
+            await self.label("Listening")
+
+    async def batch(self, lines, received=None, by="claude"):
+        if all(isinstance(c, Command) and c.verb in SHOW_VERBS for c in map(parse_line, lines)):
+            return await self.brain(by=by).raw(lines, received)  # drawing needs no hands
+        if self.ordering():
+            raise ValueError(REFLEX_BUSY)
+        lease = self.authority.post(Grant()).lease
+        if isinstance(lease, Refused):
+            raise ValueError(f"refused: {lease.reason}")
+        self.spoke = False
+        brain = None
+        try:
+            brain = self.running = self.brain(lease=lease, by=by)
+            self.planned = tuple(plain(line) for line in lines)
+            if self.tell:
+                self.tell(Planned(self.planned))
+            return await brain.raw(lines, received)
+        finally:
+            if self.running is brain:
+                self.running = None
+                self.planned = ()
+            held = brain.executor.hands.lease if brain else lease  # a yes swaps in a fresh lease
+            if self.reflex is None or self.reflex.lease is not held:
+                self.authority.post(Release(held.epoch))
+
+    def counts(self, started_mono):
+        """Words said at this time are the user's now: not from before a stop, nor from before the user took over."""
+        st = self.authority.state
+        return started_mono >= st.stopped_mono and not (st.phase is Phase.PAUSED and started_mono < st.paused_mono)
+
+    def asked(self, started_mono, text=""):
+        """In Live mode one request is many turns: what the user said before in it is kept, to hold a send."""
+        self.safeguard.new_request(keep_words=self.live is not None)
+        if self.live is None:
+            self.forget_looks()
+        self.safeguard.heard(text)
+        if self.counts(started_mono):
+            self.safeguard.user_asked(text)
+        self.authority.post(Asked(started_mono))
+        if self.drive and self.local:
+            self.safeguard.learn_in_background()  # binds: tens of ms, not on the caller
+
+    def forget_looks(self):
+        """A new request: no act is refused for what it did before, and the next screen goes as a picture."""
+        self.tried.clear()
+        self.looked = None
+
+    def ours(self, since_mono: float) -> list | None:
+        """Do It's own surfaces that may change on screen from `since_mono` (time.monotonic()) on, in screen logical
+        pixels: the name tag, and drawings that fade in or out. None when one may be anywhere."""
+        rects = self.island.ours(since_mono)
+        if self.ink is not None:
+            now = self.ink.clock()
+            fading = self.ink.scene.fading(now - (time.monotonic() - since_mono), now + effect.GIVE_UP_S)
+            if fading is None:
+                return None
+            rects += fading
+        return rects
+
+    def steered(self, started_mono, text="") -> str:
+        """The user spoke while a request was open: a standing order ends so the model reads the words, a pause or a
+        stop lifts unless the words are older than the pause, and a batch that is acting is cut at once. What the
+        model must be told about a cut batch (which lines ran, which were cut), else ""."""
+        self.spoke = True
+        self.safeguard.heard(text)
+        if self.counts(started_mono):
+            self.safeguard.user_asked(text)
+        if self.reflex:
+            self.reflex.cancel("the user said something: read it before going on")
+        brain = self.running
+        if not self.authority.steer(started_mono) or brain is None:
+            return ""
+        return brain.cut_note()
+
+    def on_input(self, cause: Cause):
+        self.authority.interrupt(cause)
+
+    def on_transition(self, t):
+        if t.after.phase in (Phase.PAUSED, Phase.STOPPED):
+            self.safeguard.forget_words()  # a takeover or the talk key ends what was ordered, as a stop does
+        running = self.job and not self.job.done() and not self.stopping
+        if t.fx & Fx.CANCEL or (t.fx & Fx.HALT and running):
+            asyncio.ensure_future(self.stop())
+        if t.fx & Fx.CANCEL:
+            asyncio.ensure_future(self.live_stop())
+            if self.on_kill:
+                self.on_kill(t.why)
+
+    async def stop(self, notify=True):
+        self.stopping = True
+        self.safeguard.forget_words()
+        self.safeguard.cancel()
+        self.audio.clear()
+        if self.live is not None:
+            self.live.cancel_tools()
+        self.fresh_after = self.clock.now()
+        if self.reflex:
+            self.reflex.cancel("the task was stopped")
+        for job in (self.transcription, self.job):
+            if job and not job.done() and job != asyncio.current_task():
+                job.cancel()
+                await asyncio.gather(job, return_exceptions=True)
+        if self.current:
+            self.stopped.add(self.current)
+            self.tasks.done(self.current)
+            self.current = None
+        self.stopping = False
+        if notify:
+            await self.label("Paused")
+            await self.publish_tasks()
+
+    async def close(self):
+        await self.safeguard.close()
+        await self.stop(False)
+        await self.live_stop()
+        if self.monitor:
+            self.monitor.stop()
+        if self.input and hasattr(self.input, "close"):
+            self.input.close()
+        if hasattr(self.port.guard, "close"):
+            self.port.guard.close()
+        if self.capture:
+            self.capture.stop()
+            if hasattr(self.capture.backend, "stop"):
+                self.capture.backend.stop()
+        if self.local and sys.platform.startswith("linux"):
+            from ..linux.portal import close_shared
+
+            close_shared()
+        self.tasks.close()
+        if self.telemetry:
+            self.telemetry.close()
+
+    def watch(self) -> str | None:
+        """Start watching the keyboard and mouse, so that Esc twice and the user's hands act on the session. Does
+        nothing if it already does. Why it cannot, or None."""
+        if self.monitor is None:
+            from ..act.interrupt import UserInputMonitor
+
+            monitor = UserInputMonitor(self.on_input, self.on_island, self.holding).start()
+            if monitor.error:
+                monitor.stop()
+                return monitor.error
+            self.monitor = monitor
+        return None
+
+    def on_island(self) -> bool:
+        """The user's own pointer is on Do It's island: hover and presses there are not a takeover."""
+        return self.island.user_on_island(self.port.at)
+
+    def holding(self) -> bool:
+        """Do It holds a mouse button down: the pointer is its own until it lets go, and the user moving it takes over."""
+        return self.port.held.button is not None
+
+    def island_mask(self, capture_mono: float, width: int, height: int) -> tuple[tuple[int, int, int, int], ...]:
+        """The island's recent bounds in this capture's frame pixels: the one place global logical px become frame px
+        for the mask."""
+        d = self.capture.display if self.capture is not None else None
+        if d is None:
+            return ()
+        sx, sy = width / d.width_pt, height / d.height_pt
+        return tuple((math.floor((r.x - d.x) * sx), math.floor((r.y - d.y) * sy),
+                      math.ceil(r.w * sx) + 1, math.ceil(r.h * sy) + 1) for r in self.island.masked(capture_mono))
+
+    async def start_drive(self):
+        """Watch the keyboard and mouse, then open input. On Wayland input comes
+        first: its portal session (one dialog) also shares the screen."""
+        from ..linux.inject import make_guard, make_live_backend
+
+        if error := self.watch():
+            raise ValueError(f"{error}. Live mode needs it for Esc twice and for your input to win "
+                             "(add yourself to the input group, then log in again)")
+        self.input = await asyncio.to_thread(make_live_backend)
+        self.port.use(self.input, await asyncio.to_thread(make_guard, self.cfg.protected_apps))
+        from ..linux import desktop, hyprland
+
+        self.windows = hyprland.window_at if desktop() == "hyprland" else None
+        self.cursor = hyprland.cursor_at if desktop() == "hyprland" else None
+        if desktop() == "hyprland" and (path := hyprland.socket_path()):
+            self.port.hand = await asyncio.to_thread(self.lender, path)
+            from ..linux import atspi
+
+            await asyncio.to_thread(atspi.warm)
+            self.press_at = atspi.press_at
+
+    def lender(self, path):
+        """Each pointer act borrows the user's pointer and puts it back (act/borrow.py), and on Hyprland with
+        follow_mouse the keyboard stays with the window the act left it on."""
+        from ..act.borrow import Borrow
+        from ..linux import hyprland
+
+        focus = hyprland.KeyboardStays(self.input.sync, path) if hyprland.KeyboardStays.needed(path) else None
+        return Borrow(lambda: hyprland.cursor_at(path), lambda: self.monitor.moved_at if self.monitor else None, focus)
+
+    def where(self, point):
+        """The window under `point` (screen logical pixels), or with the keyboard when `point` is None. Unknown
+        where this desktop cannot name windows; WindowUnreadable where it can and did not."""
+        from ..safety.consequence import Where, WindowUnreadable
+
+        try:
+            c = self.windows(point) if self.windows else None
+        except (OSError, RuntimeError, ValueError, KeyError) as exc:
+            raise WindowUnreadable(WindowUnreadable.MESSAGE) from exc
+        return Where(c.get("class", ""), c.get("title", ""), c.get("address", "")) if c else Where()
+
+    def pointer_box(self):
+        """Where the real pointer is drawn into a captured frame, in screen logical pixels, or None when unknown."""
+        try:
+            at = self.cursor() if self.cursor else None
+        except (OSError, RuntimeError, ValueError, KeyError):
+            return None
+        return (at[0] - 8, at[1] - 8, 40.0, 48.0) if at else None
+
+    def drawn(self) -> list:
+        """Where Do It's own cursor and tag are drawn now (and the island), in screen logical pixels: like the real
+        pointer, they are not the target changing."""
+        return self.island.ours(time.monotonic())
+
+    def desk(self, keys):
+        """Hyprland's window list for a local session: the screen shows one workspace."""
+        if not (self.local and sys.platform.startswith("linux")):
+            return {}
+        from ..linux import hyprland
+
+        path = hyprland.socket_path()
+        return {"desk": hyprland.summary(path, keys=keys)} if path else {}
+
+    @property
+    def apps(self):
+        """`open` and `focus`: the installed apps and the desk's windows, read when asked."""
+        if self._apps is None:
+            from ..linux.launch import Apps
+
+            self._apps = Apps(self.cfg.protected_apps)
+        return self._apps
+
+    @apps.setter
+    def apps(self, value):
+        self._apps = value
+
+    async def ensure_capture(self):
+        """Open input (when driving) and start the screen capture, once: the first call needs it, and the app starts
+        it before any call so the first request already has a screen."""
+        async with self.capturing:
+            if self.capture:
+                return
+            if self.drive and self.input is None:
+                await self.start_drive()
+            from ..capture.backends import make_backend
+            from ..capture.capturer import Capturer
+            from ..capture.displays import pick_display
+
+            self.capture = Capturer(
+                make_backend("auto", self.cfg.exclude_bundle_ids),
+                pick_display(self.cfg.display),
+                self.clock,
+                self.ring,
+            )
+            self.capture.feed.mask = self.island_mask
+            self.capture.start()
+
+    async def call(self, op, **args):
+        received = self.clock.now()
+        received_mono = time.monotonic()
+        if not self.app and op in ("act", "run_task") and not self.ordering():
+            self.asked(time.monotonic())
+        if self.local and op == "run_task":
+            self.validate_mode(args.get("mode") or self.mode)
+        if self.local and op in ("observe", "run_task", "act", "decide"):
+            await self.ensure_capture()
+        if self.local and op in ("observe", "act", "decide"):
+            await self.first_frame()
+        match op:
+            case "observe":
+                if not await self.ring.wait_first():
+                    raise ValueError("no screen frame")
+                reflex = await self.reflex_report()
+                reaction = None
+                if self.ordering():
+                    await asyncio.to_thread(self.capture.catch_up)
+                elif (args.get("settle") or reflex) and self.acted_t is not None:
+                    reaction = await self.settled(self.acted_t, self.acted_near)
+                reacted = asdict(reaction) if reaction else {}
+                f = self.show()
+                unchanged = self.looked is not None and await asyncio.to_thread(effect.same_look, self.looked, f)
+                if not unchanged:
+                    self.looked = f
+                out = dict(
+                    jpeg=None if unchanged else f.b64(),
+                    **({"screen": effect.UNCHANGED} if unchanged else {}),
+                    seq=f.seq,
+                    label=self.status,
+                    mode=self.mode,
+                    tasks=await self.call("tasks"),
+                    **({"reflex": reflex} if reflex else {}),
+                    **({"reaction": reacted} if reacted else {}),
+                    **self.desk(keys=not args.get("settle")),
+                )
+                stamp("observe", settle=bool(args.get("settle")), frame_seq=f.seq,
+                      frame_mono=self.clock.to_mono(f.t), received_mono=received_mono, returned_mono=time.monotonic(),
+                      jpeg_bytes=0 if unchanged else len(f.jpeg), size=[f.width, f.height], **reacted)
+                return out
+            case "tasks":
+                return [self.describe(t) for t in self.tasks.list()]
+            case "task_status":
+                return self.describe(self.tasks.get(args["id"]))
+            case "set_mode":
+                self.idle()
+                self.validate_mode(args["mode"])
+                self.mode = args["mode"]
+                return dict(mode=self.mode)
+            case "stop":
+                self.authority.interrupt(Cause(Interrupt.STOP, Source.STOP_CALL))
+                await self.stop()
+                return dict(stopped=True)
+            case "run_task":
+                return await self.start(**args)
+            case "act":
+                self.idle()
+                self.validate_mode(self.mode)
+                self.effect_t = None
+
+                async def act():
+                    await self.fresh()
+                    return await self.batch(args["lines"], received)
+
+                self.job = asyncio.create_task(act())
+                try:
+                    return await self.job
+                except asyncio.CancelledError:
+                    if asyncio.current_task().cancelling():
+                        raise
+                    raise ValueError("interrupted")
+                finally:
+                    self.acted_t = self.effect_t or self.clock.now()  # a change seen while watching still counts
+                    self.acted_near = pointer_target(args["lines"])
+                    await self.label("Listening")
+            case "decide":
+                answers = await get_decider(self.cfg.decider, self.cfg).decide(
+                    [Question(**q) for q in args["questions"]],
+                    images=self.ring.latest(),
+                )
+                return [asdict(a) for a in answers]
+            case _:
+                raise ValueError("unknown operation")
+
