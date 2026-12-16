@@ -1,8 +1,9 @@
 """Which acts have consequences: send, delete, pay, post.
 
-The accessibility bus is off on this desk, so a click at pixel coordinates carries no element name. What is
-left is the target text the model states (`click X Y "Send"`), the window's class and title, and the keys
-that send. What none of those show gets through; the README lists it under "Confirm before consequences".
+A click at pixel coordinates mostly carries no element name: only GTK and Qt windows on Hyprland name the
+button there (Control, checked in rules.py). What is left is the target text the model states
+(`click X Y "Send"`), the window's class and title, and the keys that send. What none of those show gets
+through; the README lists it under "Confirm before consequences".
 """
 from __future__ import annotations
 
@@ -126,15 +127,28 @@ class Where:
     app: str = ""
     title: str = ""
     address: str = ""
+    device: str = ""  # "" for a laptop window, "phone" for the app in front on the phone (app is its package)
 
     @property
     def kinds(self) -> frozenset[str]:
+        if self.device == "phone":  # the app in front on the phone: its package is its kind
+            from ..phone.apps import PHONE_KINDS  # lazy: do_it.phone.apps imports this module
+
+            return frozenset({PHONE_KINDS[self.app]} if self.app in PHONE_KINDS else ())
         page = (BROWSER_ANY if BROWSER_CLASS.search(self.app) else BROWSER_TAIL).sub("", self.title)
         return frozenset(k for k, (app, title) in KINDS.items() if app.search(self.app) or title.search(page))
 
     def named(self) -> str:
         title = self.title if len(self.title) <= TITLE_CHARS else self.title[:TITLE_CHARS] + "…"
         return f" in {title}" if title else ""
+
+
+@dataclass(frozen=True)
+class Control:
+    """What accessibility says an act lands on, never a value: for typing, whether the keyboard is in a password field;
+    for a click, the name of the button there. Empty when it is not known."""
+    password: bool = False
+    name: str = ""
 
 
 class WindowUnreadable(Exception):
@@ -238,6 +252,13 @@ def _keyboard(place: Where, keys: set[str], tabbed: bool) -> Consequence | None:
     return None
 
 
+def says(text: str, place: Where) -> frozenset[Consequence]:
+    """What a click's label, or a button's name, says the click does, from its words alone."""
+    text = text.replace("_", " ")
+    out = {c for c, p in LABELS.items() if p.search(text) and not (c is Consequence.POST and NOT_POSTING.search(text))}
+    return frozenset(out | {c for kind, (c, p) in IN_A_KIND.items() if kind in place.kinds and p.search(text)})
+
+
 def judge(cmd: Command, where, held=(), tabbed=frozenset()) -> Held | NeedsTarget | None:
     """None: nothing here needs the user. Held: ask first. NeedsTarget: the model must say what it clicks.
     `where`: a Where, or a function that reads it, called only when the answer depends on the window.
@@ -252,6 +273,12 @@ def judge(cmd: Command, where, held=(), tabbed=frozenset()) -> Held | NeedsTarge
                 if pattern.search(label) and not (consequence is Consequence.POST and NOT_POSTING.search(label)):
                     return _ask(consequence, describe(cmd), look())
             place = look()
+            if place.device == "phone":  # the phone's own words for an act with consequences ("Share", "Add to story")
+                from ..phone.apps import PHONE_CONSEQUENCE
+
+                for consequence, pattern in PHONE_CONSEQUENCE.items():
+                    if pattern.search(label.strip()):
+                        return _ask(consequence, describe(cmd), place)
             for kind, (consequence, pattern) in IN_A_KIND.items():
                 if kind in place.kinds and pattern.search(label):
                     return _ask(consequence, describe(cmd), place)

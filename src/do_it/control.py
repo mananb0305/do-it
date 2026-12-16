@@ -94,6 +94,8 @@ class Source(enum.Enum):
     KEYBOARD = "the keyboard"
     WATCHER_DIED = "a dead keyboard watcher"
     STOP_CALL = "do_it_stop"
+    CHECKPOINT = "the steps check"
+    PHONE_TOUCH = "your finger on the phone"
 
 
 @dataclass(frozen=True)

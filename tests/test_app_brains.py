@@ -371,6 +371,31 @@ def test_do_it_timing_stamps_the_request_the_spawn_and_each_event_of_the_stream(
     assert "result" in [r["ev"] for r in stream]
 
 
+def used(context, **message):
+    """An assistant message whose model call read `context` tokens, most of them from the cache."""
+    usage = {"input_tokens": 3, "cache_read_input_tokens": context - 1003, "cache_creation_input_tokens": 1000,
+             "output_tokens": 40}
+    return {"type": "assistant", "message": {**message, "usage": usage}}
+
+
+def test_each_requests_tokens_and_tool_calls_go_to_the_app_log_and_the_timing_file(claude, monkeypatch, tmp_path, caplog):
+    log = tmp_path / "timing.jsonl"
+    monkeypatch.setenv("DO_IT_TIMING", str(log))
+    total = {"input_tokens": 9, "output_tokens": 120, "cache_read_input_tokens": 52000, "cache_creation_input_tokens": 2400}
+    claude.say([used(20000, content=[tool("observe")]), RESULT, used(31000, content=[tool("act", lines=["press enter"])]),
+                RESULT, used(32000, content=[text("Done.")]), result("Done.", usage=total)])
+    events = Events()
+    runner = ClaudeRunner(StubHost(), events)
+    with caplog.at_level(logging.INFO, logger="do_it"):
+        runner.start("press enter")
+        finished(runner, events)
+    runner.close()
+    (record,) = [r for r in timing_records(log) if r["kind"] == "claude_usage"]
+    assert (record["input"], record["output"], record["cache_read_input"], record["cache_creation_input"]) == (9, 120, 52000, 2400)
+    assert record["tools"] == 2 and record["context"] == 32000  # the last call read the whole conversation once
+    assert "9 input, 120 output, 52000 cache read and 2400 cache written tokens and 2 tool calls" in caplog.text
+
+
 def test_without_do_it_timing_the_stream_leaves_no_file(claude, monkeypatch, tmp_path):
     monkeypatch.delenv("DO_IT_TIMING", raising=False)
     events = Events()
@@ -448,6 +473,146 @@ def test_warm_starts_claude_before_any_request_and_the_requests_share_the_proces
     assert len(claude.runs()) == 1  # no start-up between requests
     assert claude.requests() == ["open firefox", "now search for weather"]
     assert runner.session_id == "sess-2"
+    runner.close()
+
+
+def earlier(request):
+    """The two lines a fresh conversation's first request opens with, and the request after them."""
+    lines, _, rest = request.partition("\n\n")
+    head, items = lines.split("\n")
+    assert head == "This is a new conversation. The last requests before it, and how they ended:"
+    return items, rest
+
+
+def test_a_conversation_whose_last_request_read_too_much_is_replaced_by_a_fresh_one_before_the_next_request(claude, monkeypatch):
+    from do_it.linux.app import brains
+
+    monkeypatch.setattr(brains, "CONTEXT_MAX", 50000)
+    claude.say([used(30000, content=[tool("observe")]), RESULT, used(60000, content=[text("Open.")]),
+                result("Firefox is open.\nIt shows the start page.")])
+    events = Events()
+    runner = ClaudeRunner(StubHost(), events)
+    runner.start("open firefox")
+    finished(runner, events)
+    wait_for(lambda: len(claude.runs()) == 2, "no fresh process was started")  # ready before the next request
+    claude.say([result("Searched.")])
+    runner.start("now search for weather")
+    wait_for(lambda: ("done", "Searched.") in events, f"{list(events)}")
+    assert len(claude.runs()) == 2 and "--resume" not in claude.runs()[1]["argv"]
+    items, rest = earlier(claude.requests()[-1])
+    assert items == '"open firefox": Firefox is open. It shows the start page.' and rest == "now search for weather"
+    runner.close()
+
+
+def test_a_conversation_under_the_limit_carries_on(claude, monkeypatch):
+    from do_it.linux.app import brains
+
+    monkeypatch.setattr(brains, "CONTEXT_MAX", 50000)
+    claude.say([used(40000, content=[text("Open.")]), result("Firefox is open.")])
+    events = Events()
+    runner = ClaudeRunner(StubHost(), events)
+    runner.start("open firefox")
+    finished(runner, events)
+    runner.start("now search for weather")
+    wait_for(lambda: len(kinds(events, "done")) == 2, f"{list(events)}")
+    assert len(claude.runs()) == 1 and claude.requests() == ["open firefox", "now search for weather"]
+    runner.close()
+
+
+def test_a_conversation_left_idle_is_replaced_by_a_fresh_one_told_how_the_last_requests_ended(claude, monkeypatch):
+    from do_it.linux.app import brains
+
+    monkeypatch.setattr(brains, "IDLE_S", 0.5)
+    claude.say([result("Credit balance is too low", subtype="error_during_execution", is_error=True)])
+    events = Events()
+    runner = ClaudeRunner(StubHost(), events)
+    runner.start("open firefox")
+    finished(runner, events)
+    claude.say([result("Firefox is open.")])
+    runner.start("try again")
+    wait_for(lambda: ("done", "Firefox is open.") in events, f"{list(events)}")
+    assert len(claude.runs()) == 1  # used again within IDLE_S
+    wait_for(lambda: len(claude.runs()) == 2, "the idle conversation was kept")
+    runner.start("now search for weather")
+    wait_for(lambda: len(claude.requests()) == 3, f"{claude.requests()}")
+    assert "--resume" not in claude.runs()[1]["argv"]
+    items, rest = earlier(claude.requests()[-1])
+    assert items == '"open firefox": failed: Credit balance is too low; "try again": Firefox is open.'
+    assert rest == "now search for weather"
+    runner.close()
+
+
+def test_a_conversation_idle_past_the_limit_while_the_computer_slept_is_replaced_at_the_next_request(claude, monkeypatch):
+    from do_it.linux.app import brains
+
+    events = Events()
+    runner = ClaudeRunner(StubHost(), events)
+    runner.start("open firefox")
+    finished(runner, events)
+    monkeypatch.setattr(brains, "IDLE_S", 0.2)  # the timer set for the old limit has not fired: as after a suspend
+    time.sleep(0.3)
+    claude.say([result("Searched.")])
+    runner.start("now search for weather")
+    wait_for(lambda: ("done", "Searched.") in events, f"{list(events)}")
+    assert len(claude.runs()) == 2 and "--resume" not in claude.runs()[1]["argv"]
+    assert earlier(claude.requests()[-1]) == ('"open firefox": Firefox is open.', "now search for weather")
+    runner.close()
+
+
+def test_a_conversation_saved_by_the_last_start_is_resumed_only_if_it_ended_under_half_an_hour_ago(claude, monkeypatch):
+    recent = ClaudeRunner(StubHost(), Events(), kept=("sess-recent", time.time() - 29 * 60))
+    recent.warm()
+    old = ClaudeRunner(StubHost(), Events(), kept=("sess-old", time.time() - 31 * 60))
+    old.warm()
+    wait_for(lambda: len(claude.runs()) == 2, "never started")
+    resumed = [r["argv"][r["argv"].index("--resume") + 1] for r in claude.runs() if "--resume" in r["argv"]]
+    assert resumed == ["sess-recent"]
+    recent.close()
+    old.close()
+
+
+def test_a_resumed_conversation_left_idle_after_the_start_is_replaced_by_a_fresh_one(claude, monkeypatch):
+    from do_it.linux.app import brains
+
+    monkeypatch.setattr(brains, "IDLE_S", 0.5)
+    kept = []
+    runner = ClaudeRunner(StubHost(), Events(), kept=("sess-recent", time.time() - 60), keep=lambda *k: kept.append(k))
+    runner.warm()
+    wait_for(lambda: len(claude.runs()) == 2, "the resumed conversation was kept idle")
+    assert "--resume" in claude.runs()[0]["argv"] and "--resume" not in claude.runs()[1]["argv"]
+    assert kept == [("", 0.0)]
+    runner.close()
+
+
+def test_each_finished_request_saves_the_conversation_for_the_next_start_and_a_stop_forgets_it(claude):
+    kept, events = [], Events()
+    runner = ClaudeRunner(StubHost(), events, keep=lambda *k: kept.append(k))
+    before = time.time()
+    runner.start("open firefox")
+    finished(runner, events)
+    wait_for(lambda: kept, "nothing was saved")
+    (session, at), = kept
+    assert session == "sess-1" and before <= at <= time.time()
+    claude.say([message(tool("observe")), {"pause": 30}, result()])
+    runner.start("now search for weather")
+    wait_for(lambda: len(claude.requests()) == 2, "never asked")
+    runner.stop()
+    wait_for(lambda: events[-1] == ("status", "Idle") and not runner.busy, f"never stopped: {list(events)}")
+    assert kept[1:] == [("", 0.0)]  # and the stopped request's end does not save it again
+    runner.close()
+
+
+def test_a_fresh_conversation_forgets_the_one_saved_for_the_next_start(claude, monkeypatch):
+    from do_it.linux.app import brains
+
+    monkeypatch.setattr(brains, "CONTEXT_MAX", 50000)
+    claude.say([used(60000, content=[text("Open.")]), result("Firefox is open.")])
+    kept, events = [], Events()
+    runner = ClaudeRunner(StubHost(), events, keep=lambda *k: kept.append(k))
+    runner.start("open firefox")
+    finished(runner, events)
+    wait_for(lambda: len(claude.runs()) == 2, "no fresh process was started")
+    assert kept == [("", 0.0)]
     runner.close()
 
 
@@ -1436,6 +1601,43 @@ def test_the_apps_answer_reaches_the_act_that_asked(desktop, monkeypatch, yes):
         host.close()
 
 
+@linux_only
+@pytest.mark.parametrize("answer", ["yes", "no", "none"])
+def test_a_long_request_waits_for_the_users_yes_to_go_on_and_otherwise_stops(desktop, monkeypatch, answer):
+    from do_it.control import Phase, Source
+    from do_it.ink import Ink
+
+    starts, hand, user = desktop
+    monkeypatch.setattr("do_it.server.session.CHECKPOINT_ACTS", 2)
+    overlay, stops = Overlay(), []
+    host = Host(Config(provider="fake", decider="fake", confirm_timeout_s=0.5 if answer == "none" else 30),
+                ink=Ink(overlay), on_escape=stops.append)
+    try:
+        host.call("observe")
+        host.new_task()
+        host.call("act", lines=["click 2 3"])
+        host.call("act", lines=["click 4 5"])
+        assert overlay.bubble is None  # the first CHECKPOINT_ACTS acts ask nothing
+        clicks = len([e for e in hand.posted if e.kind == "mouse_down"])
+        work = host.post("act", lines=["click 6 7"])
+        wait_for(lambda: overlay.bubble is not None and overlay.bubble.answerable, "no question")
+        assert overlay.bubble.text == "2 steps so far. Keep going?"
+        assert len([e for e in hand.posted if e.kind == "mouse_down"]) == clicks  # nothing acts while it asks
+        if answer != "none":
+            host.answer(answer == "yes", overlay.bubble.ticket)
+        if answer == "yes":
+            assert work.result(5) == ["click 6 7 (ok)"] and not stops
+            assert len([e for e in hand.posted if e.kind == "mouse_down"]) == clicks + 1
+        else:
+            with pytest.raises(ValueError, match="did not go on after 2 steps"):
+                work.result(5)
+            assert [c.source for c in stops] == [Source.CHECKPOINT]  # the app stops the brain, as for Stop
+            assert host.session.authority.state.phase is Phase.STOPPED
+            assert len([e for e in hand.posted if e.kind == "mouse_down"]) == clicks
+    finally:
+        host.close()
+
+
 # ------------------------------------------------------------------ Esc twice
 
 
@@ -1474,6 +1676,7 @@ def test_esc_twice_in_the_app_ends_the_task_and_the_next_task_drives_again(claud
         host.call("act", lines=["click 2 3"])
         assert any(e.kind == "mouse_down" for e in hand.posted)
         finished(runner, runner.emit)
+        runner.close()
     finally:
         host.close()
 
@@ -1489,6 +1692,7 @@ def test_once_the_users_task_ends_no_brain_takes_the_hands(claude, desktop):
         runner.start("open firefox")
         finished(runner, runner.emit)
         assert host.session.authority.post(Grant()).lease == Refused(REFUSALS[Phase.IDLE])
+        runner.close()
     finally:
         host.close()
 
@@ -1505,6 +1709,7 @@ def test_a_keyboard_watcher_that_died_keeps_the_app_from_driving(claude, desktop
         runner = ClaudeRunner(host, Events())
         runner.start("open firefox")
         finished(runner, runner.emit)
+        runner.close()
         with pytest.raises(ValueError, match="dead keyboard watcher"):
             host.call("act", lines=["click 2 3"])
         assert hand.posted == []
@@ -1638,6 +1843,7 @@ def test_claude_guide_carries_what_do_it_knows_about_the_desk(claude, monkeypatc
     argv = claude.runs()[0]["argv"]
     guide = argv[argv.index("--append-system-prompt") + 1]
     assert guide.startswith("You drive the user's Linux desktop") and "Launcher: super. Browser: firefox." in guide
+    runner.close()
 
 
 @linux_only
@@ -1849,7 +2055,8 @@ def test_a_stop_that_was_answered_leaves_no_timer_behind(claude):
     wait_for(lambda: claude.requests(), "never started")
     runner.stop()
     wait_for(lambda: events[-1] == ("status", "Idle") and not runner.busy, f"never stopped: {list(events)}")
-    assert not [t for t in threading.enumerate() if isinstance(t, threading.Timer)]
+    # the conversation's idle timer is the one meant to stay
+    assert not [t for t in threading.enumerate() if isinstance(t, threading.Timer) and t is not runner.expiry]
     runner.close()
 
 

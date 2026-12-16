@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 import socket
 
-from ...island.motion import Rect, Screen
+from ...island.motion import CARD_W, Rect, Screen
 from .state import OVERLAY_CLASS, PANEL_CLASS
 
 log = logging.getLogger(__name__)
@@ -37,8 +37,9 @@ class Hypr:
 
 
 def island_screen(hypr) -> Screen | None:
-    """The monitor the island goes on, with its top bar's band: the focused one on Hyprland, else the first GDK knows
-    (no band). None when there is no monitor at all."""
+    """The monitor the island goes on, with its bar's band, its bottom reserved zone and the top of a dock over its
+    centre column: the focused one on Hyprland, else the first GDK knows (nothing reserved, no dock). None when there
+    is no monitor at all. Read-only IPC."""
     if hypr is not None:
         try:
             monitors = hypr.ask("j/monitors")
@@ -49,7 +50,14 @@ def island_screen(hypr) -> Screen | None:
         if m is not None:
             w, h = (m["height"], m["width"]) if m.get("transform", 0) % 2 else (m["width"], m["height"])
             scale = m.get("scale") or 1
-            return Screen(m["name"], Rect(m["x"], m["y"], w / scale, h / scale), m.get("reserved", (0, 0, 0, 0))[1])
+            area = Rect(m["x"], m["y"], w / scale, h / scale)
+            reserved = list(m.get("reserved") or (0, 0, 0, 0)) + [0, 0, 0, 0]
+            try:
+                layers = hypr.ask("j/layers")
+            except (OSError, ValueError, RuntimeError):
+                log.warning("could not ask Hyprland for the layers; the island keeps to the reserved zone", exc_info=True)
+                layers = {}
+            return Screen(m["name"], area, reserved[1], reserved[3], dock_top(layers, m["name"], area, CARD_W))
     from gi.repository import Gdk
 
     monitors = Gdk.Display.get_default().get_monitors()
@@ -58,6 +66,18 @@ def island_screen(hypr) -> Screen | None:
     first = monitors.get_item(0)
     g = first.get_geometry()
     return Screen(first.get_connector() or "", Rect(g.x, g.y, g.width, g.height), 0)
+
+
+def dock_top(layers: dict, monitor: str, area: Rect, column: float) -> float | None:
+    """The top (global y) of the highest layer that sits on `monitor`'s bottom edge over its centre `column` px, not
+    ours, less than half the screen tall: a dock that reserves no room. None when there is none. `layers`: Hyprland's
+    `j/layers`, whose geometry is global."""
+    bottom, cx = area.y + area.h, area.x + area.w / 2
+    tops = [float(layer["y"]) for level in (layers.get(monitor) or {}).get("levels", {}).values() for layer in level
+            if not str(layer.get("namespace", "")).startswith("do-it")
+            and 0 < layer.get("h", 0) < area.h / 2 and abs(layer["y"] + layer["h"] - bottom) <= 2
+            and layer["x"] < cx + column / 2 and layer["x"] + layer.get("w", 0) > cx - column / 2]
+    return min(tops, default=None)
 
 
 def give_back_focus(hypr) -> None:

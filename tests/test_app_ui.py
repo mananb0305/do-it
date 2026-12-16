@@ -191,6 +191,8 @@ class FakeHypr:
         self.dispatched = []
 
     def ask(self, command):
+        if command == "j/layers":
+            return {}  # no dock
         return self.clients if command == "j/clients" else self.monitors
 
     def dispatch(self, command):
@@ -1572,6 +1574,62 @@ def test_the_real_backends_hand_the_choice_to_the_session_at_once_and_at_build(t
     finally:
         default.close()
         chosen.close()
+
+
+@needs_gtk
+def test_the_users_rules_survive_a_relaunch_and_reach_the_session_at_build_and_at_once(tmp_path, monkeypatch):
+    from do_it.config import Config
+    from do_it.linux.app import brains
+
+    monkeypatch.setattr(brains, "load_config", lambda: Config(provider="fake", decider="fake"))
+    first = ui.DoItApp(backends=lambda *_: SimpleNamespace(close=lambda: None), make_tray=None, path=tmp_path / "app.json")
+    first.known = []
+    first.set_rules([{"text": "Never open my WhatsApp", "on": True}, {"text": "Don't open any .env file", "on": False}])
+    again = ui.DoItApp(make_tray=None, path=tmp_path / "app.json")  # the app started again, with its real backends
+    again.known = []
+    assert again.settings.rules == first.settings.rules
+    backends = again.backends()
+    try:
+        backends.runner("claude")
+        safeguard = backends.host.session.safeguard
+        assert [r.text for r in safeguard.rules.rules if r.blocks] == ["Never open my WhatsApp"]
+        again.set_rules([{"text": "Don't open any .env file", "on": True}])
+        assert [r.text for r in safeguard.rules.rules if r.blocks] == ["Don't open any .env file"], "no rebuild"
+        assert again._backends is backends
+    finally:
+        backends.close()
+
+
+@needs_gtk
+def test_claudes_conversation_survives_a_relaunch_and_a_stop_forgets_it(tmp_path, monkeypatch):
+    from test_app_brains import FakeClaude, wait_for
+
+    from do_it.config import Config
+    from do_it.linux.app import brains
+
+    claude = FakeClaude(tmp_path, monkeypatch)
+    monkeypatch.setattr(brains, "load_config", lambda: Config(provider="fake", decider="fake"))
+    monkeypatch.setattr("do_it.linux.desktop", lambda: "kde")  # warm() must not start a capture of this desktop
+    first = ui.DoItApp(make_tray=None, path=tmp_path / "app.json")
+    first.known = []
+    backends = first.backends()
+    try:
+        backends.keep("sess-9", time.time() - 60)  # what the runner saves as a request ends, from its own thread
+        assert pump(lambda: ui.Settings.load(first.path).claude_session == "sess-9", timeout=2)
+        again = ui.DoItApp(make_tray=None, path=tmp_path / "app.json")  # the app started again
+        again.known = []
+        relaunched = again.backends()
+        try:
+            relaunched.runner("claude").warm()
+            wait_for(lambda: claude.runs(), "claude never started")
+            argv = claude.runs()[0]["argv"]
+            assert argv[argv.index("--resume") + 1] == "sess-9"
+            relaunched.runner("claude").stop()
+            assert pump(lambda: ui.Settings.load(again.path).claude_session == "", timeout=2)
+        finally:
+            relaunched.close()
+    finally:
+        backends.close()
 
 
 @needs_gtk

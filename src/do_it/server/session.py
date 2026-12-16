@@ -22,12 +22,12 @@ from ..brain import BrainConfig
 from ..capture.feed import settle
 from ..capture.ring import FrameRing
 from ..clock import SessionClock, stamp
-from ..commands import POINTER, SHOW_VERBS, Command, parse_line
+from ..commands import POINTER, SHOW_VERBS, Command, Rejected, format_command, parse_line, quote
 from ..control import Asked, Authority, Cause, Expire, Fx, Grant, Interrupt, Phase, Refused, Release, Source, refusal
 from ..decide import Question, get_decider, judge_decider
 from ..ink import Ink
 from ..island.board import IslandBoard
-from ..news import IslandFacts, Planned, plain
+from ..news import IslandFacts, Planned, PhoneStatus, on_phone, plain
 from ..providers import get_provider
 from ..reflex import judged
 from ..reflex.run import Running
@@ -35,11 +35,12 @@ from ..safety import rules
 from ..safety.review import family_of
 from ..safety.safeguard import Record, Safeguard
 from ..safety.scope import pointed_at
+from ..safety.user_rules import covered
 from ..tasks import TaskStore
 from ..types import Frame
 from . import effect
-from .confirm import Asker
-from .dispatch import DryRunOnly, SessionBrain, WireGate, WireSink, scripted
+from .confirm import Asker, anchor_of
+from .dispatch import DryRunOnly, SessionBrain, SpeechHold, WireGate, WireSink, scripted
 
 HEADER = struct.Struct(">BdI")
 REMOTE_SETTLE_QUIET_S = 0.3
@@ -49,6 +50,11 @@ FIRST_FRAME_S = 60.0
 # Claude Code drops a tool call that is silent for 300 s, and an HTTP client may give up after 60.
 REFLEX_REPLY_S = 50.0
 REFLEX_BUSY = "busy: the reflex is still running; observe waits for it to end"
+LOOK_BUDGET_S = 0.04  # reading the controls listed with a look
+PLACE_BUDGET_S = 0.15  # reading them to place a click by name: the whole window, or no click
+NUMBERS_S = 9.0  # how long the badges of "show numbers" show, and "click 7" means the seventh
+NUMBERED_MAX = 40
+CHECKPOINT_ACTS = 80  # in the app, a request that has made this many acts waits for the user's Yes to go on, and again
 MODES = {"dry-run", "background", "drive"}
 log = logging.getLogger(__name__)
 
@@ -56,10 +62,31 @@ log = logging.getLogger(__name__)
 def pointer_target(lines):
     for line in reversed(lines):
         cmd = parse_line(line)
-        if isinstance(cmd, Command) and cmd.verb in POINTER:
+        if isinstance(cmd, Command) and cmd.verb in POINTER and "control" not in cmd.args:
             a = cmd.args
             return (a["x2"], a["y2"]) if "x2" in a else (a["x"], a["y"])
     return None
+
+
+def unusable(exc):
+    """A phone that cannot be used (do_it.phone.Unavailable) as the model's error: the reason, and the user's fix."""
+    return ValueError(f"{exc.reason}. Tell the user to {exc.fix}; do not retry" if exc.fix else exc.reason)
+
+
+class BothHands:
+    """The one Authority's hands when a phone is enabled: a stop, a takeover or the user's words let go of what the
+    laptop's port and the phone hold, at once, on the caller's thread (control.Hands)."""
+
+    def __init__(self, port, phone):
+        self.port, self.phone = port, phone
+
+    @property
+    def last_post_mono(self):
+        return self.port.last_post_mono
+
+    def release_held(self, put_back=False):
+        self.phone.release()
+        return self.port.release_held(put_back)
 
 
 class Session:
@@ -71,8 +98,12 @@ class Session:
         self.app = app
         self.input = None
         self.windows = None  # point -> the window there (linux.hyprland.window_at), once the desk is known
+        self.stacked = None  # () -> the windows on screen, bottom to top (linux.hyprland.stack), once the desk is known
         self.cursor = None  # () -> where the real pointer is (linux.hyprland.cursor_at), once the desk is known
         self.press_at = None  # a model's plain click pressed without the pointer (linux.atspi.press_at), on Hyprland
+        self.atspi = None  # what the safeguard asks accessibility (linux.atspi password_field, button_name), on Hyprland
+        self.controls = None  # the named controls of the window in front (linux.atspi.scan), on Hyprland
+        self.numbered = (0.0, ())  # (when, ((name, nth), ...)): the controls "show numbers" badged, for "click 7"
         self.monitor = None
         self.on_kill = None
         self.cfg = cfg
@@ -80,7 +111,15 @@ class Session:
         self.clock = SessionClock()
         self.port = InputPort(DryRunBackend(), clock=self.clock, live=False)
         self.port.focused = lambda: self.where(None)
-        self.authority = Authority(self.port)
+        self.phone = None  # the user's phone (do_it.phone.Phone) when cfg.phone_enabled; every phone hook is `if self.phone`
+        self.phone_apps = ()  # the phone's app list the user's rules were last understood with
+        if cfg.phone_enabled and self.local:
+            from ..config import PHONE_PROTECTED_APPS
+            from ..phone import Phone
+
+            cfg.protected_apps = list(dict.fromkeys([*cfg.protected_apps, *PHONE_PROTECTED_APPS]))
+            self.phone = Phone(cfg, rules=lambda: self.safeguard.rules, on_touch=self.on_phone_touch, clock=self.clock)
+        self.authority = Authority(BothHands(self.port, self.phone) if self.phone else self.port)
         self.asker = Asker(self.authority, cfg.confirm_timeout_s)
         self.safeguard = Safeguard(cfg, Record(Path(cfg.data_dir) / "actions.log"))
         try:
@@ -96,7 +135,9 @@ class Session:
         self.pending = {}
         self.audio = bytearray()
         self.job = None
+        self.acts = 0  # the acts of the request in progress
         self.running = None  # the brain of the batch that is acting
+        self.speech_hold = SpeechHold()  # its next line waits while the user's words are made out
         self._apps = None
         self.capturing = asyncio.Lock()  # one start of the capture, whoever asks first
         self.current = None
@@ -377,24 +418,29 @@ class Session:
         for t in self.tasks.list():
             await self.emit("task.updated", **self.describe(t))
 
-    def brain(self, provider=None, decider=None, planning=False, lease=None, by="claude"):
+    def brain(self, provider=None, decider=None, planning=False, lease=None, by="claude", on=""):
         """planning=True: the provider writes the lines (a task), not the owner (`act`). `by`: the family of the model
         whose lines these are, so the other family reviews them."""
         cfg = self.cfg
         decision = get_decider(decider or cfg.decider, cfg)
         if planning:
             by = family_of(provider or cfg.provider)
-        sink = WireSink(self, scripted=planning and scripted(provider or cfg.provider), lease=lease, actor=by)
-        if not self.local:
-            sink.held.keys = list(self.state.get("held", []))
+        if on == "phone":
+            rig = self.phone.rig(self, lease, by)
+            ring, sink, gate = rig.ring, rig.sink, rig.gate
+        else:
+            sink = WireSink(self, scripted=planning and scripted(provider or cfg.provider), lease=lease, actor=by)
+            if not self.local:
+                sink.held.keys = list(self.state.get("held", []))
+            ring, gate = self.ring, WireGate(self, sink, by)
         b = SessionBrain(
             provider=get_provider(provider or cfg.provider, cfg),
             decider=decision,
-            ring=self.ring,
+            ring=ring,
             executor=sink,
             clock=self.clock,
             tasks=self.tasks,
-            gate=WireGate(self, sink, by),
+            gate=gate,
             printer=lambda _: None,
             telemetry=self.telemetry,
             config=BrainConfig(
@@ -612,7 +658,7 @@ class Session:
             except Exception as exc:
                 log.warning("no grounder %s: %s", cfg.grounder, exc)
                 grounder = None
-        ax = self.ax_query if "ax.query" in self.capabilities else None
+        ax = self.ax_query if "ax.query" in self.capabilities else self.ax_here if self.local else None
         decider = get_decider(cfg.decider, cfg)
         resolver = Resolver(ax, grounder, self.show, chooser=decider)
         platform = sys.platform if self.local else "darwin"  # a remote client is the macOS app
@@ -621,7 +667,10 @@ class Session:
             from ..linux.profile import desk_profile
 
             profile = desk_profile()
-        agent = LiveAgent(self, backend, resolver, judge_decider(cfg), prompt=live_prompt(platform, profile, name))
+        prompt = live_prompt(platform, profile, name)
+        if rules := self.safeguard.rules.prompt():
+            prompt += "\n\n" + rules
+        agent = LiveAgent(self, backend, resolver, judge_decider(cfg), prompt=prompt)
         try:
             await agent.start()
         except Exception:
@@ -654,6 +703,93 @@ class Session:
             return None
         return [e for e in reply.get("elements", []) if isinstance(e, dict)]
 
+    async def scan(self, budget_s: float):
+        """The controls of the window in front (linux.atspi.Scan), or None where they cannot be read."""
+        if self.controls is None:
+            return None
+        from ..config import DEFAULT_PROTECTED_APPS
+
+        return await asyncio.to_thread(self.controls, None, budget_s, (*self.cfg.protected_apps, *DEFAULT_PROTECTED_APPS))
+
+    async def ax_here(self):
+        """The Live resolver's accessibility tier on this desktop: the controls of the window in front as a client's
+        ax.query gives them (AX roles, boxes in frame pixels). None when they cannot be read, so it asks no more."""
+        from ..linux.atspi import AX_ROLES
+
+        frame = self.ring.newest()
+        scan = await self.scan(PLACE_BUDGET_S)
+        if scan is None or frame is None or scan.why and not scan.complete:
+            return None
+        m = Mapping.for_frame(frame)
+        sx, sy = m.shot_w / m.width_pt, m.shot_h / m.height_pt
+        return [{"role": AX_ROLES.get(c.role, "AXGroup"), "title": c.name, "x": (c.box[0] - m.origin_x) * sx,
+                 "y": (c.box[1] - m.origin_y) * sy, "w": c.box[2] * sx, "h": c.box[3] * sy} for c in scan.items]
+
+    def listed(self, scan, frame) -> dict:
+        """`controls` for a look: each named control of the window in front at its middle in frame pixels, as the
+        model can click it (click @"Name", or #N for the Nth of a name)."""
+        from ..linux.atspi import listing
+
+        if scan is None or not scan.items:
+            return {}
+        m = Mapping.for_frame(frame)
+        out = []
+        for c, k in listing(scan.items):
+            if (at := m.to_shot(*c.middle)) is not None:
+                out.append(f'{c.role} {quote(c.name)}{f"#{k}" if k else ""} at {at[0]} {at[1]}'
+                           + (f" ({', '.join(c.states)})" if c.states else ""))
+        if len(scan.items) > len(out) or not scan.complete:
+            out.append("(more not listed)")
+        return {"controls": out}
+
+    async def place(self, commands, frame):
+        """Each `click @"Name"` of a batch as the click it is now: at the middle of the one control of that name in the
+        window in front, read right before the batch runs, and labelled with the control's own name, so the gate, the
+        target-moved check, the press and the pointer treat it as any click. A name that is not one control there
+        rejects the line, and so the batch."""
+        from ..linux.atspi import pick
+
+        named = [c for c in commands if isinstance(c, Command) and "control" in c.args]
+        if not named:
+            return commands
+        scan = await self.scan(PLACE_BUDGET_S)
+        m = Mapping.for_frame(frame)
+        out = []
+        for c in commands:
+            if not (isinstance(c, Command) and "control" in c.args):
+                out.append(c)
+                continue
+            control, why = pick(scan, c.args["control"], c.args["nth"]) if scan is not None else \
+                (None, 'click @"Name" needs the Do It app driving this desktop (Hyprland, AT-SPI)')
+            at = m.to_shot(*control.middle) if control else None
+            if control and at is None:
+                why = f'"{control.name}" is not on this screen'
+            if at is None:
+                out.append(Rejected(c.raw, why, c.index))
+                continue
+            placed = Command("click", {"x": at[0], "y": at[1], "button": "left", "count": 1, "target": control.name},
+                             c.raw, c.index, source=c.raw)
+            placed.raw = format_command(placed)
+            out.append(placed)
+        return out
+
+    async def show_numbers(self, lines) -> list[str]:
+        """ "show numbers": a numbered badge drawn at the corner of each named control of the window in front, gone
+        after NUMBERS_S; until then "click 7" means the seventh (by its name, found again right before the click)."""
+        from ..linux.atspi import listing
+
+        scan, frame = await self.scan(PLACE_BUDGET_S), self.ring.newest()
+        if scan is None or not scan.items or frame is None or self.ink is None:
+            return [f"{lines[0]} (error: {(scan.why if scan else '') or 'no named controls to number in the window in front'})"]
+        m, marks, names = Mapping.for_frame(frame), [], []
+        for c, k in listing(scan.items, NUMBERED_MAX):
+            if (at := m.to_shot(c.box[0] + 4, c.box[1] + 4)) is not None:
+                names.append((c.name, k))
+                marks.append(Command("point_at", {"x": at[0], "y": at[1], "label": str(len(names))}, ""))
+        self.ink.apply(marks, m, ttl_s=NUMBERS_S)
+        self.numbered = (time.monotonic(), tuple(names))
+        return [f"{lines[0]} (ok: numbered {len(names)} controls)"]
+
     async def live_act(self, lines):
         """Live tool `act`: the same path as MCP act (safety gate, modes)."""
         if self.job and not self.job.done():
@@ -669,9 +805,11 @@ class Session:
         finally:
             await self.label("Listening")
 
-    async def batch(self, lines, received=None, by="claude"):
+    async def batch(self, lines, received=None, by="claude", on=""):
+        if on == "phone":
+            await self.linked()
         if all(isinstance(c, Command) and c.verb in SHOW_VERBS for c in map(parse_line, lines)):
-            return await self.brain(by=by).raw(lines, received)  # drawing needs no hands
+            return await self.brain(by=by, on=on).raw(lines, received)  # drawing needs no hands; on the phone, the mirror
         if self.ordering():
             raise ValueError(REFLEX_BUSY)
         lease = self.authority.post(Grant()).lease
@@ -680,10 +818,13 @@ class Session:
         self.spoke = False
         brain = None
         try:
-            brain = self.running = self.brain(lease=lease, by=by)
-            self.planned = tuple(plain(line) for line in lines)
+            brain = self.running = self.brain(lease=lease, by=by, on=on)
+            self.planned = tuple((on_phone if on == "phone" else plain)(line) for line in lines)
             if self.tell:
                 self.tell(Planned(self.planned))
+            if on == "phone":
+                with self.phone.engage():
+                    return await brain.raw(lines, received)
             return await brain.raw(lines, received)
         finally:
             if self.running is brain:
@@ -701,6 +842,7 @@ class Session:
     def asked(self, started_mono, text=""):
         """In Live mode one request is many turns: what the user said before in it is kept, to hold a send."""
         self.safeguard.new_request(keep_words=self.live is not None)
+        self.acts = 0
         if self.live is None:
             self.forget_looks()
         self.safeguard.heard(text)
@@ -745,6 +887,11 @@ class Session:
     def on_input(self, cause: Cause):
         self.authority.interrupt(cause)
 
+    def on_phone_touch(self, mono: float):
+        """A finger on the phone's glass while a phone batch runs or just ran (Phone.engaged): the user takes over, as
+        with the laptop's mouse. Called on the touch watch's thread."""
+        self.authority.interrupt(Cause(Interrupt.TAKEOVER, Source.PHONE_TOUCH, mono))
+
     def on_transition(self, t):
         if t.after.phase in (Phase.PAUSED, Phase.STOPPED):
             self.safeguard.forget_words()  # a takeover or the talk key ends what was ordered, as a stop does
@@ -756,8 +903,26 @@ class Session:
             if self.on_kill:
                 self.on_kill(t.why)
 
+    async def checkpoint(self):
+        """Every CHECKPOINT_ACTS acts of one request, the island asks the user whether to go on, with the Yes a send
+        gets: a model that loops cannot use up the user's Claude allowance unseen. No, or no answer, stops the request."""
+        done, self.acts = self.acts, self.acts + 1
+        if not (self.app and done and done % CHECKPOINT_ACTS == 0 and self.ink and self.ink.answers):
+            return
+        lease = self.authority.post(Grant()).lease
+        if isinstance(lease, Refused):
+            raise ValueError(lease.reason)
+        anchor = anchor_of(None, self.ring.newest(), self.ink.window())
+        answer = await self.asker.ask(self.ink, lease, f"{done} steps so far. Keep going?", anchor, accept=True)
+        if isinstance(answer, str):
+            self.authority.interrupt(Cause(Interrupt.STOP, Source.CHECKPOINT))
+            raise ValueError(f"the user did not go on after {done} steps: {answer}")
+        self.authority.post(Release(answer.epoch))
+
     async def stop(self, notify=True):
         self.stopping = True
+        if self.phone:
+            self.phone.release()  # touch up, key up, adb ops in flight killed: before anything that may wait
         self.safeguard.forget_words()
         self.safeguard.cancel()
         self.audio.clear()
@@ -783,6 +948,8 @@ class Session:
         await self.safeguard.close()
         await self.stop(False)
         await self.live_stop()
+        if self.phone:
+            self.phone.close()  # our scrcpy server, ffmpeg, the watches and the mirror, by tracked handle
         if self.monitor:
             self.monitor.stop()
         if self.input and hasattr(self.input, "close"):
@@ -832,6 +999,25 @@ class Session:
         return tuple((math.floor((r.x - d.x) * sx), math.floor((r.y - d.y) * sy),
                       math.ceil(r.w * sx) + 1, math.ceil(r.h * sy) + 1) for r in self.island.masked(capture_mono))
 
+    def frame_mask(self, capture_mono: float, width: int, height: int) -> tuple[tuple[int, int, int, int], ...]:
+        """What no frame shows: the island, and every window the user's own rules cover, so the model and the second look
+        never see a blocked app or a file's contents. When the windows cannot be read, the whole frame."""
+        rects = self.island_mask(capture_mono, width, height)
+        d = self.capture.display if self.capture is not None else None
+        if not (self.safeguard.rules.blocks or self.phone) or self.stacked is None or d is None:
+            return rects
+        try:
+            stack = self.stacked()
+            hidden = covered(stack, self.safeguard.rules)
+            if self.phone:  # the mirror shows the phone, fenced apps too: the phone is seen only through on="phone"
+                hidden += [(*map(float, c["at"]), *map(float, c["size"])) for c in stack
+                           if c.get("class", "").lower() == "scrcpy"]
+        except Exception:
+            return ((0, 0, width, height),)
+        sx, sy = width / d.width_pt, height / d.height_pt
+        return rects + tuple((math.floor((x - d.x) * sx), math.floor((y - d.y) * sy), math.ceil(w * sx) + 1,
+                              math.ceil(h * sy) + 1) for x, y, w, h in hidden)
+
     async def start_drive(self):
         """Watch the keyboard and mouse, then open input. On Wayland input comes
         first: its portal session (one dialog) also shares the screen."""
@@ -841,10 +1027,12 @@ class Session:
             raise ValueError(f"{error}. Live mode needs it for Esc twice and for your input to win "
                              "(add yourself to the input group, then log in again)")
         self.input = await asyncio.to_thread(make_live_backend)
-        self.port.use(self.input, await asyncio.to_thread(make_guard, self.cfg.protected_apps))
+        self.port.use(self.input, await asyncio.to_thread(make_guard, self.cfg.protected_apps, lambda: self.safeguard.rules))
         from ..linux import desktop, hyprland
 
         self.windows = hyprland.window_at if desktop() == "hyprland" else None
+        if desktop() == "hyprland":
+            self.stacked = lambda: hyprland.stack(hyprland.ask("j/monitors"), hyprland.ask("j/clients"))
         self.cursor = hyprland.cursor_at if desktop() == "hyprland" else None
         if desktop() == "hyprland" and (path := hyprland.socket_path()):
             self.port.hand = await asyncio.to_thread(self.lender, path)
@@ -852,6 +1040,8 @@ class Session:
 
             await asyncio.to_thread(atspi.warm)
             self.press_at = atspi.press_at
+            self.atspi = atspi
+            self.controls = atspi.scan
 
     def lender(self, path):
         """Each pointer act borrows the user's pointer and puts it back (act/borrow.py), and on Hyprland with
@@ -901,7 +1091,7 @@ class Session:
         if self._apps is None:
             from ..linux.launch import Apps
 
-            self._apps = Apps(self.cfg.protected_apps)
+            self._apps = Apps(self.cfg.protected_apps, rules=lambda: self.safeguard.rules)
         return self._apps
 
     @apps.setter
@@ -926,8 +1116,61 @@ class Session:
                 self.clock,
                 self.ring,
             )
-            self.capture.feed.mask = self.island_mask
+            self.capture.feed.mask = self.frame_mask
             self.capture.start()
+
+    async def linked(self):
+        """The phone, linked, for an on="phone" call. ValueError with the user's fix when it cannot be used."""
+        if self.phone is None:
+            raise ValueError("no phone: the user turns on Phone in Do It's settings")
+        from ..phone import Unavailable
+
+        try:
+            await self.phone.link()
+        except Unavailable as exc:
+            if self.tell:
+                self.tell(PhoneStatus(f"Phone: {exc.reason}"))
+            raise unusable(exc) from None
+        if self.tell:
+            self.tell(PhoneStatus("Phone connected"))
+        if self.phone.apps is not self.phone_apps:
+            self.phone_apps = self.phone.apps
+            await self.understand_phone_apps()
+        return self.phone
+
+    async def observe_phone(self, settle=False):
+        """do_it_observe(on="phone"): the phone's picture, grey and `withheld` while an app the model must not see is in
+        front, with the app in front, why input would be refused now, and what this link cannot do."""
+        from ..phone import Unavailable
+
+        phone = await self.linked()
+        try:
+            look = await asyncio.to_thread(phone.look, settle)
+        except Unavailable as exc:
+            raise unusable(exc) from None
+        f, now = look.frame, look.now
+        lost = now.caps.lost()
+        return dict(jpeg=f.b64(), seq=f.seq, label=self.status, mode=self.mode, tasks=await self.call("tasks"),
+                    phone=dict(app=now.app.named() if now.app else "", size=[f.width, f.height],
+                               **({"withheld": look.withheld} if look.withheld else {}),
+                               **({"refused": now.refusal.why} if now.refusal else {}),
+                               **({"lost": lost} if lost else {})))
+
+    async def understand_phone_apps(self):
+        """The user's rules understood again with the phone's apps, so a rule naming an app only the phone has ("Never
+        open PhonePe") is enforced there. A Settings edit keeps them: DoItApp.understood adds the same apps."""
+        items = [{"text": r.text, "on": r.on} for r in self.safeguard.rules.rules]
+        if not items:
+            return
+        from ..phone.apps import known
+        from ..safety.user_rules import compile_rules
+
+        laptop = []
+        if sys.platform.startswith("linux"):
+            from ..linux.launch import known_apps
+
+            laptop = await asyncio.to_thread(known_apps)
+        self.safeguard.use_rules(compile_rules(items, [*laptop, *known(self.phone.apps)]))
 
     async def call(self, op, **args):
         received = self.clock.now()
@@ -941,6 +1184,8 @@ class Session:
         if self.local and op in ("observe", "act", "decide"):
             await self.first_frame()
         match op:
+            case "observe" if args.get("on") == "phone":
+                return await self.observe_phone(bool(args.get("settle")))
             case "observe":
                 if not await self.ring.wait_first():
                     raise ValueError("no screen frame")
@@ -951,10 +1196,12 @@ class Session:
                 elif (args.get("settle") or reflex) and self.acted_t is not None:
                     reaction = await self.settled(self.acted_t, self.acted_near)
                 reacted = asdict(reaction) if reaction else {}
+                scanning = asyncio.ensure_future(self.scan(LOOK_BUDGET_S))  # read while the frame is compared
                 f = self.show()
                 unchanged = self.looked is not None and await asyncio.to_thread(effect.same_look, self.looked, f)
                 if not unchanged:
                     self.looked = f
+                listed = {} if unchanged else self.listed(await scanning, f)
                 out = dict(
                     jpeg=None if unchanged else f.b64(),
                     **({"screen": effect.UNCHANGED} if unchanged else {}),
@@ -964,6 +1211,7 @@ class Session:
                     tasks=await self.call("tasks"),
                     **({"reflex": reflex} if reflex else {}),
                     **({"reaction": reacted} if reacted else {}),
+                    **listed,
                     **self.desk(keys=not args.get("settle")),
                 )
                 stamp("observe", settle=bool(args.get("settle")), frame_seq=f.seq,
@@ -989,10 +1237,13 @@ class Session:
                 self.idle()
                 self.validate_mode(self.mode)
                 self.effect_t = None
+                if args.get("unlooked"):  # the user's own words, planned on the screen as it is, not on a look
+                    self.shown_seq = None
 
                 async def act():
+                    await self.checkpoint()
                     await self.fresh()
-                    return await self.batch(args["lines"], received)
+                    return await self.batch(args["lines"], received, on=args.get("on", ""))
 
                 self.job = asyncio.create_task(act())
                 try:
@@ -1003,8 +1254,10 @@ class Session:
                     raise ValueError("interrupted")
                 finally:
                     self.acted_t = self.effect_t or self.clock.now()  # a change seen while watching still counts
-                    self.acted_near = pointer_target(args["lines"])
+                    self.acted_near = None if args.get("on") == "phone" else pointer_target(args["lines"])
                     await self.label("Listening")
+            case "numbers":
+                return await self.show_numbers(args["lines"])
             case "decide":
                 answers = await get_decider(self.cfg.decider, self.cfg).decide(
                     [Question(**q) for q in args["questions"]],

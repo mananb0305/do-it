@@ -5,7 +5,9 @@ IPC) is asked which window is active and which window is on top at the event's
 point, fresh each time: Hyprland reports no moves or resizes on its event
 socket, so a cached desk goes stale. Keys and text are refused while a protected
 app is active; presses, scrolls and drags are refused where a protected app is
-on top. If the compositor cannot answer, the event is refused.
+on top. A window the user's own rules cover (an app they named, a file they named
+in its title) is held the same way. If the compositor cannot answer, the event is
+refused.
 """
 from __future__ import annotations
 
@@ -16,6 +18,7 @@ import threading
 from dataclasses import dataclass
 
 from ..act.events import OSEvent
+from ..safety.user_rules import UserRules, refusal as broken
 
 IFACE = "dev.doit.Guard"
 MODMASK = {"shift": 1, "control": 4, "option": 8, "cmd": 64}  # Hyprland's modmask bits
@@ -112,9 +115,16 @@ class KWinDesk:
 
 
 class Guard:
-    def __init__(self, protected, desk=None) -> None:
+    def __init__(self, protected, desk=None, rules=None) -> None:
         self.protected = {p.lower() for p in protected}
         self.desk = desk or KWinDesk()
+        self.rules = rules or UserRules  # () -> the user's own rules now
+
+    def _covered(self, w: Window | None, names=()) -> str | None:
+        """Why the user's own rules keep input out of this window, or None."""
+        names, title = (w.names, w.title) if w is not None else (names, "")
+        r = self.rules().windows(names, title)
+        return broken(r, f'The window {names[0] if names else ""} "{title[:60]}" is one it covers') if r else None
 
     def _is_protected(self, names) -> bool:
         return any(n in self.protected for n in names)
@@ -130,14 +140,19 @@ class Guard:
             desk = self.desk()
         except Exception as exc:
             return f"cannot check which window would get this input ({exc})"
-        if keys and self._is_protected(desk.active) and not desk.keys_to_layer and not self._compositor_keeps(e, mods, desk):
-            return f"{desk.active[0]} is protected and has focus: click another window first"
+        if keys and not desk.keys_to_layer and not self._compositor_keeps(e, mods, desk):
+            if self._is_protected(desk.active):
+                return f"{desk.active[0]} is protected and has focus: click another window first"
+            if why := self._covered(desk.focus, desk.active):
+                return why
         if points:
             if at is None:
                 return "unknown pointer position"
             top = desk.top_at(*at)
             if top and self._is_protected(top.names):
                 return f"{top.names[0]} is protected and is on top at {at[0]:.0f},{at[1]:.0f}"
+            if top and (why := self._covered(top)):
+                return why
         return scope(e, at, mods, desk) if scope else None
 
     @staticmethod

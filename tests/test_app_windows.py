@@ -151,7 +151,7 @@ ISLAND_SPEAKING = APP + PREFIX + textwrap.dedent("""
 def test_broadway_the_island_says_speaking_with_how_to_quiet_it_and_goes_back(broadway):
     r = once(broadway, ISLAND_SPEAKING)
     assert r["speaking"] == ["speaking", ["Speaking", "Esc twice or Stop to quiet it"], True]
-    assert r["after"] == r["listening"] == ["listening", ["Listening", ""], False]
+    assert r["after"] == r["listening"] == ["listening", ["Listening"], False], "a quiet Listening, no words yet"
 
 
 ISLAND_STOPPED = APP + PREFIX + textwrap.dedent("""
@@ -484,6 +484,7 @@ SETTINGS = APP + PREFIX + textwrap.dedent("""
         out["titles"] = [r.get_title() for r in rows]
         out["engine"] = win.engine.get_subtitle()
         out["local row"] = win.local.get_visible()
+        out["wake while not always listening"] = win.wake.get_visible()
         out["speak row"] = [win.speak.get_title(), win.speak.get_subtitle(), win.speak.get_active(),
                             win.speak.get_visible()]
         win.speak.set_active(True)
@@ -537,6 +538,12 @@ SETTINGS = APP + PREFIX + textwrap.dedent("""
         win.language.set_selected(list(ui.LANGUAGES).index("hi-IN"))
         pump(0.2)
         out["hindi"] = [win.local.get_visible(), win.engine.get_subtitle()]
+        out["wake row"] = [win.wake.get_mapped(), win.wake.get_title(), win.wake.get_subtitle(), win.wake.get_active()]
+        out["titles always listening"] = [w.get_title() for w in walk(win) if type(w).__name__ in (
+            "ActionRow", "ComboRow", "SwitchRow", "PasswordEntryRow") and w.get_mapped()]
+        win.wake.set_active(True)
+        pump(0.2)
+        out["wake on"] = [app.settings.wake_word, json.loads((Path(sys.argv[1]) / "app.json").read_text())["wake_word"]]
         out["speak hindi"] = [win.speak.get_visible(), win.speak.get_subtitle()]
         os.environ["SARVAM_API_KEY"] = "not-a-key"
         win._refresh()
@@ -565,6 +572,30 @@ SETTINGS = APP + PREFIX + textwrap.dedent("""
         win.risk.set_selected(0)
         out["risk back"] = [app.settings.consequences, list(told)]
 
+        told_rules = []
+        app._backends = SimpleNamespace(rules=told_rules.append, close=lambda: None)
+        app.known = []
+        yours = next(g for g in walk(win) if type(g).__name__ == "PreferencesGroup" and g.get_title() == "Your rules")
+        out["rules group"] = [yours.get_description(), win.rule_entry.get_title(), win.rule_rows]
+        for text in ("Never open my WhatsApp", "  do not open any env file from any notepad or anything ",
+                     "don't open too many tabs", "   "):
+            win.rule_entry.set_text(text)
+            win.rule_entry.emit("apply")
+            pump(0.1)
+        out["rule rows"] = [[r.get_title(), r.get_subtitle()] for r in win.rule_rows]
+        out["rule entry after"] = win.rule_entry.get_text()
+        out["rules saved"] = json.loads((Path(sys.argv[1]) / "app.json").read_text())["rules"]
+        out["rules told"] = [[r.text for r in u.rules if r.blocks] for u in told_rules]
+        next(w for w in walk(win.rule_rows[0]) if isinstance(w, Gtk.Switch)).set_active(False)
+        pump(0.1)
+        out["rule off"] = [win.rule_rows[0].get_subtitle(), app.settings.rules[0]["on"],
+                           [r.text for r in told_rules[-1].rules if r.blocks]]
+        next(w for w in walk(win.rule_rows[2]) if isinstance(w, Gtk.Button)
+             and w.get_icon_name() == "user-trash-symbolic").emit("clicked")
+        pump(0.1)
+        out["rules after delete"] = [[r.get_title() for r in win.rule_rows], len(told_rules),
+                                     [r["text"] for r in json.loads((Path(sys.argv[1]) / "app.json").read_text())["rules"]]]
+
         win.set_default_size(360, 700)
         pump(0.6)
         out["ellipsized at 360"] = [l.get_label() for l in walk(win) if isinstance(l, Gtk.Label) and l.get_mapped()
@@ -592,7 +623,7 @@ def test_broadway_the_windows_are_titled_do_it(broadway):
 @needs_gtk
 def test_broadway_settings_are_grouped_by_decision_with_short_titles(broadway):
     r = once(broadway, SETTINGS)
-    assert r["groups"] == ["Before it acts", "Listening", "Thinking", "You", "Keys", "Shortcuts"]
+    assert r["groups"] == ["Before it acts", "Your rules", "Listening", "Thinking", "You", "Phone", "Keys", "Shortcuts"]
     assert all(len(t.split()) <= 3 and "(" not in t for t in r["titles"]), r["titles"]
     assert "Whisper (base.en)" in r["engine"] and "No Sarvam or Deepgram key is set" in r["engine"]
     assert r["local row"] is True
@@ -658,6 +689,18 @@ def test_broadway_speak_answers_sits_by_always_listening_and_says_what_key_is_mi
 
 
 @needs_gtk
+def test_broadway_the_wake_word_row_sits_under_always_listening_only_while_it_is_on(broadway):
+    r = once(broadway, SETTINGS)
+    assert r["wake while not always listening"] is False
+    assert r["wake row"] == [True, "Wake word", f"Only act when I start with \u201c{APP_NAME}\u201d", False]
+    titles = r["titles always listening"]
+    assert titles[titles.index("Always listening") + 1] == "Wake word"
+    assert all(len(t.split()) <= 3 and "(" not in t for t in titles), titles
+    assert r["wake on"] == [True, True], "saved, and the switch applied at once"
+    assert r["ellipsized at 360"] == [], "the row is still shown at the narrowest width"
+
+
+@needs_gtk
 def test_broadway_escape_closes_settings(broadway):
     r = once(broadway, SETTINGS)
     assert r["escape"] and all(r["closed"]), r
@@ -678,6 +721,27 @@ def test_broadway_the_choice_for_risky_acts_defaults_to_never_applies_at_once_an
     assert value == "Never do it (test mode)" and "applies at once" in description
     assert r["risk chosen"] == ["ask", ["ask"], True], "told to the running session; nothing was rebuilt"
     assert r["risk back"] == ["never", ["ask", "never"]]
+
+
+@needs_gtk
+def test_broadway_your_rules_are_added_switched_and_deleted_with_how_each_was_understood(broadway):
+    r = once(broadway, SETTINGS)
+    about, entry, rows = r["rules group"]
+    assert "Never open my WhatsApp" in about and entry == "Add a rule" and rows == []
+    assert r["rule rows"] == [
+        ["Never open my WhatsApp", "Blocks the app: WhatsApp"],
+        ["do not open any env file from any notepad or anything", "Blocks files matching: .env, .env.*, *.env"],
+        ["don't open too many tabs", "Told to the assistant and the checker"]]
+    assert r["rule entry after"] == ""
+    assert r["rules saved"] == [{"text": "Never open my WhatsApp", "on": True},
+                                {"text": "do not open any env file from any notepad or anything", "on": True},
+                                {"text": "don't open too many tabs", "on": True}]
+    assert r["rules told"][-1] == ["Never open my WhatsApp", "do not open any env file from any notepad or anything"], \
+        "told to the running session at once"
+    assert r["rule off"] == ["Off. Blocks the app: WhatsApp", False,
+                             ["do not open any env file from any notepad or anything"]]
+    assert r["rules after delete"] == [["Never open my WhatsApp", "do not open any env file from any notepad or anything"],
+                                       5, ["Never open my WhatsApp", "do not open any env file from any notepad or anything"]]
 
 
 QUESTION = APP + PREFIX + textwrap.dedent("""

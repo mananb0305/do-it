@@ -29,6 +29,7 @@ class FakeLiveBackend:
     max_fps = 1.0
     audio_rate = 24_000
     prefers_crops = False
+    act_frames = False
 
     def __init__(self, model: str = "fixture", *, script=None, silence_ms: int = 300, think_s: float = 0.0):
         self.model = model or "fixture"
@@ -40,6 +41,7 @@ class FakeLiveBackend:
         self.frames_sent = 0
         self.reconnects = 0
         self.results: list[tuple[str, dict]] = []
+        self.replied: list[tuple[str, dict, Frame | None]] = []
         self.texts: list[str] = []
         self.system = ""
         self.tools: list[str] = []
@@ -88,8 +90,9 @@ class FakeLiveBackend:
         await self.q.put(LiveEvent("transcript_out", text="ok"))
         await self.q.put(LiveEvent("turn_complete"))
 
-    async def send_tool_result(self, call_id: str, name: str, result: dict) -> None:
+    async def send_tool_result(self, call_id: str, name: str, result: dict, frame: Frame | None = None) -> None:
         self.results.append((name, result))
+        self.replied.append((call_id, result, frame))
         await self.q.put(LiveEvent("usage", usage=Usage()))
 
     async def events(self) -> AsyncIterator[LiveEvent]:

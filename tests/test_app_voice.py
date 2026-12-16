@@ -738,3 +738,9 @@ def test_transcriber_falls_back_to_local_whisper_without_a_key(monkeypatch):
     stt = make_transcriber("small.en", notices.append, cfg=Config()).__self__
     assert isinstance(stt, LocalSTT)
     assert stt.model == "small.en" and stt.on_notice == notices.append
+
+
+def test_push_to_talk_drops_whispers_words_for_a_cough_and_keeps_a_short_command():
+    for said, kept in (("Thank you.", ""), ("you", ""), ("Undo.", "Undo."), ("stop", "stop")):
+        ptt, _ = make_ptt(FakeMic(tone(0.5)), transcribe=lambda pcm, said=said: said)
+        assert only(talk(ptt)) == Said(kept)

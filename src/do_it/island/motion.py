@@ -46,10 +46,13 @@ class Rect:
 
 @dataclass(frozen=True)
 class Screen:
-    """The monitor the island lives on (the one the capture watches), and the top bar's band."""
+    """The monitor the island lives on (the one the capture watches), with what takes room at its edges."""
     name: str  # connector, e.g. eDP-1
     area: Rect  # the monitor, logical px
     band: float  # the top reserved zone (Hyprland `reserved` top; 0 when there is no bar)
+    bottom: float = 0.0  # the bottom reserved zone (Hyprland `reserved` bottom)
+    dock: float | None = None  # global y of the top of the highest bottom-anchored layer over the centre column (a
+    #                            dock that reserves no room), None when there is none
 
 
 @dataclass(frozen=True)
@@ -60,55 +63,59 @@ class Capsule:
     alpha: float
 
 
-SHADOW = 10.0  # room the soft shadow takes around the capsule inside the fixed surface
-GAP = 8.0  # between the bar's band (or the screen's top edge, with no bar) and the pill
-PILL_H = 44.0
-DOT_W, PILL_W, CARD_W, CARD_H = 56.0, 460.0, 560.0, 120.0
-CARD_RADIUS = 34.0
-LINE_H = 22.0  # one line of an expanded capsule's words (the view's CSS pins line-height to it)
-TALL_H = 64.0  # an expanded pill without its lines: padding above and below, the head row and the gap under it
+SHADOW = 24.0  # room the soft shadow takes around the capsule inside the fixed surface
+GAP = 12.0  # between the top of a dock layer and the pill
+EDGE_GAP = 20.0  # between the screen's bottom edge (or its bottom reserved zone) and the pill, with no dock
+PILL_H = 40.0
+DOT_W, PILL_W, CARD_W, CARD_H = 52.0, 440.0, 520.0, 120.0
+CARD_RADIUS = 26.0
+LINE_H = 21.0  # one line of an expanded capsule's words (the view's CSS pins line-height to it)
+TALL_H = 62.0  # an expanded pill without its lines: padding above and below, the head row and the gap under it
 
 
-def top(screen: Screen) -> float:
-    """The pill's top: GAP below the bar's band, so the bar stays readable and the island clear of it; GAP below the
-    screen's top edge when there is no bar."""
-    return screen.area.y + screen.band + GAP
+def base(screen: Screen) -> float:
+    """The capsule's bottom edge, global: GAP above a dock that sits over the centre column, else EDGE_GAP above the
+    screen's bottom edge or its reserved zone, whichever is higher. Every shape keeps this edge: taller ones grow up."""
+    floor = screen.area.y + screen.area.h - screen.bottom - EDGE_GAP
+    return floor if screen.dock is None else min(floor, screen.dock - GAP)
 
 
 def capsule_for(shape: Shape, screen: Screen, lines: int = 0) -> Capsule:
-    """The settled capsule for `shape` on `screen`, top-centre just below the bar. The PILL and the DOT sit over the
-    top of the content while the agent works (masked from its frames, refused to its clicks); the CARD grows down from
-    there (nothing acts while a card is up). NONE: the DOT shrunk to its centre at alpha 0.
+    """The settled capsule for `shape` on `screen`, bottom-centre on `base`. The PILL and the DOT sit over the bottom
+    of the content while the agent works (masked from its frames, refused to its clicks); the CARD grows up from there
+    (nothing acts while a card is up). NONE: the DOT shrunk to its centre at alpha 0.
 
     `lines` (model.lines): 0 is the compact capsule; n > 0 the expanded one with n lines of words, as wide as the CARD
-    and growing down from the same top: a PILL turns into a card-like capsule with its words under its title, a CARD
+    and growing up from the same bottom: a PILL turns into a card-like capsule with its words under its title, a CARD
     grows a line at a time past its own one."""
-    h, cx, y = PILL_H, screen.area.x + screen.area.w / 2, top(screen)
+    h, cx, bottom = PILL_H, screen.area.x + screen.area.w / 2, base(screen)
     match shape:
         case Shape.PILL if lines:
-            return Capsule(Rect(cx - CARD_W / 2, y, CARD_W, TALL_H + lines * LINE_H), CARD_RADIUS, 1.0)
+            tall = TALL_H + lines * LINE_H
+            return Capsule(Rect(cx - CARD_W / 2, bottom - tall, CARD_W, tall), CARD_RADIUS, 1.0)
         case Shape.PILL:
-            return Capsule(Rect(cx - PILL_W / 2, y, PILL_W, h), h / 2, 1.0)
+            return Capsule(Rect(cx - PILL_W / 2, bottom - h, PILL_W, h), h / 2, 1.0)
         case Shape.CARD:
-            return Capsule(Rect(cx - CARD_W / 2, y, CARD_W, CARD_H + max(0, lines - 1) * LINE_H), CARD_RADIUS, 1.0)
+            tall = CARD_H + max(0, lines - 1) * LINE_H
+            return Capsule(Rect(cx - CARD_W / 2, bottom - tall, CARD_W, tall), CARD_RADIUS, 1.0)
         case Shape.DOT:
-            return Capsule(Rect(cx - DOT_W / 2, y, DOT_W, h), h / 2, 1.0)
+            return Capsule(Rect(cx - DOT_W / 2, bottom - h, DOT_W, h), h / 2, 1.0)
     w, hh = DOT_W * 0.4, h * 0.4
-    return Capsule(Rect(cx - w / 2, y + (h - hh) / 2, w, hh), hh / 2, 0.0)
+    return Capsule(Rect(cx - w / 2, bottom - h + (h - hh) / 2, w, hh), hh / 2, 0.0)
 
 
 def surface_size(screen: Screen) -> tuple[int, int]:
-    """The FIXED layer-surface size: the largest capsule (the tallest expanded one, MAX_LINES of words) plus SHADOW on
-    every side, from the screen's top edge. The surface is never resized while it lives; only the drawn capsule and the
-    input region change per frame."""
+    """The FIXED layer-surface size: the largest capsule (the tallest expanded one, MAX_LINES of words) plus SHADOW
+    around it, down to the screen's bottom edge. The surface is never resized while it lives; only the drawn capsule,
+    the input region and the blur region change per frame."""
     tallest = max(capsule_for(s, screen, MAX_LINES).rect.h for s in Shape)
-    return math.ceil(CARD_W + 2 * SHADOW), math.ceil(top(screen) - screen.area.y + tallest + 2 * SHADOW)
+    return math.ceil(CARD_W + 2 * SHADOW), math.ceil(screen.area.y + screen.area.h - base(screen) + tallest + SHADOW)
 
 
 def surface_origin(screen: Screen) -> Point:
-    """Where the surface's top-left corner is, global: anchored to the top edge, centred."""
-    w, _ = surface_size(screen)
-    return screen.area.x + round((screen.area.w - w) / 2), screen.area.y
+    """Where the surface's top-left corner is, global: anchored to the bottom edge, centred."""
+    w, h = surface_size(screen)
+    return screen.area.x + round((screen.area.w - w) / 2), screen.area.y + screen.area.h - h
 
 
 # ------------------------------------------------------------------ spring
@@ -118,8 +125,8 @@ class SpringSpec:
     damping: float  # damping ratio: < 1 overshoots a little, 1 is critical
 
 
-EXPAND = SpringSpec(0.42, 0.78)  # growing (pill -> card, none -> pill): ~2 % overshoot, the "alive" feel
-COLLAPSE = SpringSpec(0.36, 1.0)  # shrinking: no overshoot, gets out of the way
+EXPAND = SpringSpec(0.42, 1.0)  # growing (pill -> card, none -> pill): critically damped, a calm grow with no overshoot
+COLLAPSE = SpringSpec(0.34, 1.0)  # shrinking: no overshoot either, and a little quicker: it gets out of the way
 SETTLE_EPS = 0.5  # px; for alpha a hundredth of this
 
 
@@ -154,17 +161,17 @@ def _reach(x: float, v: float, target: float, spec: SpringSpec) -> float:
     return (b / w) * math.exp(-(b - w * a) / b) if b > w * a else a
 
 
-CHANNELS = 5  # y (top), w, h, radius, alpha; x stays centred on the anchor
+CHANNELS = 5  # bottom, w, h, radius, alpha; x stays centred on the anchor and the bottom edge holds still
 
 
 def _channels(c: Capsule) -> tuple[float, ...]:
-    return c.rect.y, c.rect.w, c.rect.h, c.radius, c.alpha
+    return c.rect.y + c.rect.h, c.rect.w, c.rect.h, c.radius, c.alpha
 
 
 @dataclass(frozen=True)
 class Morph:
-    """A capsule in flight toward a target, as independent closed-form channels (top, w, h, radius, alpha) around a
-    fixed horizontal centre. Immutable: retargeting returns a new Morph."""
+    """A capsule in flight toward a target, as independent closed-form channels (bottom, w, h, radius, alpha) around a
+    fixed horizontal centre: a taller capsule grows up from its bottom edge. Immutable: retargeting returns a new Morph."""
     start: Capsule
     velocity: tuple[float, ...]  # d/dt of the channels at t0
     target: Capsule
@@ -192,10 +199,10 @@ class Morph:
     def at(self, now: float) -> Capsule:
         """x(t) per channel: critically damped  x = T + (c1 + c2 t) e^(-w t); under-damped
         x = T + e^(-z w t) (c1 cos(wd t) + c2 sin(wd t)), w = 2 pi / response, wd = w sqrt(1 - z^2)."""
-        y, w, h, r, a = (x for x, _ in self._state(now))
+        b, w, h, r, a = (x for x, _ in self._state(now))
         w, h = max(0.0, w), max(0.0, h)
         cx = self.target.rect.x + self.target.rect.w / 2
-        return Capsule(Rect(cx - w / 2, y, w, h), max(0.0, min(r, w / 2, h / 2)), max(0.0, min(1.0, a)))
+        return Capsule(Rect(cx - w / 2, b - h, w, h), max(0.0, min(r, w / 2, h / 2)), max(0.0, min(1.0, a)))
 
     def settled(self, now: float) -> bool:
         eps = (SETTLE_EPS,) * 4 + (SETTLE_EPS / 100,)
@@ -222,14 +229,14 @@ class Morph:
         """Everywhere the capsule can be from `now` until it settles, padded for its shadow and snapped out: the
         oscillator's envelope per channel around the target, so it holds across retargets too. None when the capsule
         is and stays invisible. This, not the drawn rect, is what the guard refuses and the capture masks."""
-        (y, vy), (w, vw), (h, vh), _, (a, va) = self._state(now)
-        ty, tw, th, _, ta = _channels(self.target)
+        (b, vb), (w, vw), (h, vh), _, (a, va) = self._state(now)
+        tb, tw, th, _, ta = _channels(self.target)
         if max(a, ta) < 0.01 and _reach(a, va, ta, self.spec) < 0.01:
             return None
-        ry, rw, rh = (_reach(x, v, t, self.spec) for x, v, t in ((y, vy, ty), (w, vw, tw), (h, vh, th)))
+        rb, rw, rh = (_reach(x, v, t, self.spec) for x, v, t in ((b, vb, tb), (w, vw, tw), (h, vh, th)))
         width = max(w, tw + rw)
-        top_ = min(y, ty - ry)
-        bottom = max(y + h, ty + ry + th + rh)
+        top_ = min(b - h, tb - rb - th - rh)
+        bottom = max(b, tb + rb)
         cx = self.target.rect.x + self.target.rect.w / 2
         return Rect(cx - width / 2, top_, width, bottom - top_).grown(SHADOW).snapped_out()
 

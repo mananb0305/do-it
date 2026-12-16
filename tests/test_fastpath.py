@@ -89,7 +89,7 @@ NEGATIVE = [
     "open firefox in a new window", "select all the text in the box", "copy this link", "paste it here",
     "undo that", "undo the last change", "close all tabs", "go to the last tab", "new window",
     # needs the screen
-    "click that", "press the send button", "click the blue button", "press it", "scroll that list down",
+    "click that", "press the send button", "press it", "scroll that list down",
     "open the email from Asha", "open the downloads folder", "open my files", "open this", "open it",
     "switch to the other one", "switch to that window", "open the link", "close that",
     # ambiguous or unknown

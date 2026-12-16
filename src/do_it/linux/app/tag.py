@@ -60,6 +60,8 @@ class TagSource(Protocol):
 
     def placed(self, rect: tag.Rect | None) -> None: ...
 
+    def avoid(self) -> tag.Rect | None: ...
+
 
 class TagSurface(Gtk.Window):
     def __init__(self, monitor: Gdk.Monitor, ls) -> None:
@@ -316,11 +318,11 @@ class TagLayer:
         label, count = self._text()
         w, h = render.tag_size(label, count)
         if watch is not None:  # a standing order is reading the screen: the tag sits outside what it reads
-            placement = tag.dock(watch.region, (w, h), surface.area) if watch.region else None
+            placement = tag.dock(watch.region, (w, h), surface.area, src.avoid()) if watch.region else None
             if placement is None:
                 return None
         else:
-            placement = tag.place(at, (w, h), surface.area)
+            placement = tag.place(at, (w, h), surface.area, src.avoid())
         if (watch is not None) != self._docked:
             self._docked = watch is not None
             self.follow.reset()  # no glide across the region on the way to the dock or back
@@ -402,3 +404,8 @@ class HostSource:
         """Where the cursor and the tag are on screen now (with shadow and ripple room), None when hidden: the
         session's checks of whether an act changed the screen leave it out."""
         self.session.island.place("tag", rect)
+
+    def avoid(self) -> tag.Rect | None:
+        """Where the island may be until it settles, with its shadow: the tag never lands under it."""
+        bound = self.session.island.now.bound
+        return None if bound is None else (bound.x, bound.y, bound.w, bound.h)

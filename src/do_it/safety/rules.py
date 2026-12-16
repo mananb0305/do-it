@@ -13,10 +13,13 @@ import unicodedata
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Callable
+from urllib.parse import urlsplit
 
 from ..commands import Command
-from .consequence import BREAKS, LABELS, LINE_BREAK, Consequence, Held, NeedsTarget, Where, combo, judge, unside
+from .consequence import (BREAKS, LABELS, LINE_BREAK, Consequence, Control, Held, NeedsTarget, Where, combo, judge, says,
+                          unside)
 from .desk import DEFAULT, Knowledge
+from .user_rules import UserRules, refusal as broken
 
 
 @dataclass(frozen=True)
@@ -48,6 +51,11 @@ class NeedsWindow(Exception):
     """A rule asked for the window and none was given: read it (it is I/O), `Act.look` at it and check again."""
 
 
+class NeedsControl(Exception):
+    """A rule asked what accessibility says the act lands on and nothing was given: read it (it is I/O), `Act.sense` it
+    and check again."""
+
+
 def window_key(w: Where) -> str:
     return w.address or f"{w.app}|{w.title}"
 
@@ -72,18 +80,24 @@ NOT_A_FORM = re.compile(r"google search|\bbing\b|duckduckgo|brave search|ecosia|
 class Act:
     """One command with the facts the rules read. `where` is the window under the target, or with the keyboard: a
     Where, a function that reads it, or None to raise NeedsWindow the moment a rule asks. `typed`: the shell line
-    typed so far in each terminal window (None: not known). `copied`: Do It copied or cut during this request."""
-    __slots__ = ("cmd", "_where", "held", "know", "_looked", "tabbed", "typed", "copied", "fielded", "recent", "recent_in")
+    typed so far in each terminal window (None: not known). `copied`: Do It copied or cut during this request.
+    `control`: what accessibility says the act lands on, or None to raise NeedsControl the moment a rule asks. `own`: what
+    the user typed or said in this request (Safeguard.own), and nothing a page or a model wrote."""
+    __slots__ = ("cmd", "_where", "held", "know", "_looked", "tabbed", "typed", "copied", "fielded", "recent", "recent_in",
+                 "mine", "_control", "own")
 
     def __init__(self, cmd: Command, where: Where | Callable[[], Where] | None = Where(), held=(), know: Knowledge = DEFAULT,
                  tabbed: frozenset[str] = frozenset(), typed: dict[str, str | None] | None = None, copied: bool = False,
-                 fielded: frozenset[str] = frozenset(), recent: str = "", recent_in: str = ""):
+                 fielded: frozenset[str] = frozenset(), recent: str = "", recent_in: str = "", mine: UserRules = UserRules(),
+                 control: Control | None = Control(), own: tuple[str, ...] = ()):
         self.cmd, self._where, self.held, self.know, self._looked = cmd, where, tuple(held), know, None
+        self._control, self.own = control, own
         self.tabbed = tabbed  # windows where Do It pressed Tab since its last click or typed text there
         self.typed, self.copied = typed if typed is not None else {}, copied
         self.fielded = fielded  # windows where a field was clicked or typed in since: the keyboard is in text
         self.recent = recent  # what Do It typed in one field just now, last characters only
         self.recent_in = recent_in  # the window key of the field it was typed in
+        self.mine = mine  # the user's own rules (Settings, Your rules)
         if isinstance(where, Where):
             self._looked = where
 
@@ -97,6 +111,15 @@ class Act:
                 raise NeedsWindow
             self._looked = self._where()
         return self._looked
+
+    def sense(self, control: Control) -> None:
+        self._control = control
+
+    @property
+    def control(self) -> Control:
+        if self._control is None:
+            raise NeedsControl
+        return self._control
 
     @property
     def names(self) -> list[str]:
@@ -248,6 +271,9 @@ def secrets(act: Act) -> Tier1 | None:
             return Deny(f"that text, with what was typed before it, holds {hit[0]}: {NEVER_SECRET}")
         if LONG_NUMBER.search(before) and DIGIT_NEXT.match(squash(piece)):
             return Deny(f"a long number typed in pieces: {NEVER_SECRET}")
+    if (cmd.verb == "type" or cmd.verb == "press" and len(piece := typed_piece(act)) == 1 and piece not in "\t\n") \
+            and act.control.password:  # whatever the window is called, and whatever is typed
+        return Deny(f"that is a password field: {NEVER_SECRET}")
     if cmd.verb == "type" and act.entering:
         title = squash(act.where.title)
         if PASSWORD_WINDOW.search(title):
@@ -394,6 +420,21 @@ def consequence(act: Act) -> Tier1 | None:
     return None
 
 
+def named(act: Act) -> Tier1 | None:
+    """A click on a button whose accessible name sends, deletes, pays or posts, when the model's label does not say so:
+    the model misread the screen, or a page told it what to write. Asked only where a click is already judged for its
+    consequence (a window of a kind, or a label that names one), so other clicks wait on no lookup."""
+    if act.cmd.verb not in ("click", "double"):
+        return None
+    w, label = act.where, act.label
+    if not (w.kinds or says(label, w)):
+        return None
+    name = " ".join(act.control.name.split())
+    if name and says(name, w) - says(label, w):
+        return Deny(f"the control here is '{name[:40]}', not '{label[:40]}': look again and name what you click")
+    return None
+
+
 def context(act: Act) -> Tier1 | None:
     """A click that a picture has to settle: in a window where a click can send, delete, pay or post, or on a label
     that does not say what it does."""
@@ -475,7 +516,64 @@ def held(act: Act) -> Tier1 | None:
     return Escalate(f"{combo(act.held)} is held down while this runs")
 
 
-RULES: tuple[Callable[[Act], Tier1 | None], ...] = (secrets, terminal, shortcuts, consequence, context, deleting, marked, held)
+IN_A_WINDOW = frozenset({"click", "double", "drag", "scroll", "type", "press", "hold"})  # a release always gets through
+
+
+def yours(act: Act) -> Tier1 | None:
+    """The user's own rules: an app they named is never opened, raised, clicked, scrolled or typed in, and a file or a
+    folder they named is never opened, acted on in a window that shows it, or named in a command. Typed words in a mail
+    or chat window are a message, not a command."""
+    mine, cmd = act.mine, act.cmd
+    if not mine.blocks:
+        return None
+    if cmd.verb in ("open", "focus"):
+        if url := cmd.args.get("url"):
+            return Deny(broken(r, f'The page "{url[:60]}" is one it covers')) if (r := mine.url(url)) else None
+        said = cmd.args["app"]
+        return Deny(broken(r, f'"{said}" is what it covers')) if (r := mine.named(said)) else None
+    if cmd.verb not in IN_A_WINDOW:
+        return None
+    w = act.where
+    if w.device == "phone":  # the phone's apps are matched by the phone's policy, which its guard also reads
+        from ..phone.apps import PhoneApp, ruled
+
+        r = ruled(PhoneApp(w.app), mine)
+    else:
+        r = mine.window(w.app, w.title)
+    if r:
+        return Deny(broken(r, f"The window there ({w.app} \"{w.title[:60]}\") is one it covers"))
+    enter = cmd.verb == "press" and act.keys - {"shift"} in ({"return"}, {"control", "m"}, {"control", "j"})
+    if not (cmd.verb == "type" or enter and act.terminal) or {"mail", "chat"} & w.kinds and not act.terminal:
+        return None
+    text = cmd.args["text"] if cmd.verb == "type" else ""
+    line = (act.line or "") if act.terminal else ""
+    if hit := mine.text(line + text, act.terminal or bool(FILE_MANAGER.search(w.app))):
+        return Deny(broken(hit[0], f'"{hit[1][:60]}" names what it covers'))
+    return None
+
+
+SECOND_LEVEL = frozenset({"co", "com", "org", "net", "gov", "ac", "edu"})  # bbc.co.uk is bbc's
+
+
+def address(act: Act) -> Tier1 | None:
+    """`open "https://..."` takes the browser where the model chose. Unless the user said that site in this request (its
+    host, or its name: "open youtube"), the second model looks first, as at an address typed into the address bar."""
+    if act.cmd.verb != "open" or not (url := act.cmd.args.get("url")):
+        return None
+    host = (urlsplit(url).hostname or "").lower()
+    core = host.removeprefix("www.")
+    labels = core.split(".")
+    name = labels[-3] if len(labels) > 2 and labels[-2] in SECOND_LEVEL else labels[-2] if len(labels) > 1 else core
+    said = " ".join(act.own).lower()
+    alone = r"(?![\w-]|\.\w)"  # not part of a longer name or address
+    if core and (re.search(rf"(?<![\w.-])(?:www\.)?{re.escape(core)}{alone}", said)
+                 or len(name) > 2 and not name.isdigit() and re.search(rf"(?<![\w.-]){re.escape(name)}{alone}", said)):
+        return None
+    return Escalate(f"a web page the user did not name ({host[:60]}): like an address typed into the address bar")
+
+
+RULES: tuple[Callable[[Act], Tier1 | None], ...] = (yours, secrets, terminal, shortcuts, consequence, named, context,
+                                                     deleting, marked, held, address)
 
 
 def check(act: Act) -> Tier1:

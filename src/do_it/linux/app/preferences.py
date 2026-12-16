@@ -11,6 +11,7 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, GLib, Gtk  # noqa: E402
 
 from ...config import Config, load_config  # noqa: E402
+from ...safety.user_rules import MAX_CHARS  # noqa: E402
 from .engines import LOCAL_MODELS, speech_engine  # noqa: E402
 from .speech import NO_PLAYER, SPEAK_ABOUT, has_player, problem, vendor_for  # noqa: E402
 from . import theme  # noqa: E402
@@ -21,6 +22,11 @@ log = logging.getLogger(__name__)
 
 TALK_START, TALK_STOP = "do-it app --talk-start", "do-it app --talk-stop"
 SERVICES = (("sarvam", "Sarvam key", "Speech in Indian languages"), ("deepgram", "Deepgram key", "Fast live speech"))
+
+
+RULES_ABOUT = (f"What {APP_NAME} must never do, in your own words, like \u201cNever open my WhatsApp\u201d or \u201cDon't open "
+               "any .env file\u201d. It obeys them every time, from its next step. Under each is how it understood it.")
+RULE_PROMPT = "Add a rule"
 
 
 KEYS_ABOUT = ("The Gemini key you add here is saved on this computer and never shown again. The Sarvam and Deepgram "
@@ -52,6 +58,9 @@ class SettingsWindow(Adw.PreferencesWindow):
                                     subtitle=f"Keep the mic open so you can speak any time, even while {APP_NAME} "
                                               "works. Tap the talk key to mute.")
         self.listen.connect("notify::active", lambda row, _: self._change(live_listen=row.get_active()))
+        self.wake = Adw.SwitchRow(title="Wake word", active=s.wake_word,
+                                  subtitle=f"Only act when I start with \u201c{APP_NAME}\u201d")
+        self.wake.connect("notify::active", lambda row, _: self._change(wake_word=row.get_active()))
         self.speak = Adw.SwitchRow(title="Speak answers", active=s.speak_answers, subtitle=SPEAK_ABOUT)
         self.speak.connect("notify::active", lambda row, _: app.set_speak(row.get_active()))
         self.sounds = Adw.SwitchRow(title="Sounds", active=s.sounds,
@@ -69,7 +78,7 @@ class SettingsWindow(Adw.PreferencesWindow):
         self.local.connect("notify::selected", lambda row, _: self._change(
             speech_model=self.local_models[row.get_selected()]))
         listening = Adw.PreferencesGroup(title="Listening")
-        for row in (self.listen, self.speak, self.sounds, self.language, self.engine, self.local):
+        for row in (self.listen, self.wake, self.speak, self.sounds, self.language, self.engine, self.local):
             listening.add(row)
 
         self.mode = Adw.ComboRow(title="Brain", model=Gtk.StringList.new(list(MODES.values())))
@@ -120,6 +129,21 @@ class SettingsWindow(Adw.PreferencesWindow):
         careful.add(self.checks)
         careful.add(self.risk)
 
+        self.yours = Adw.PreferencesGroup(title="Your rules", description=RULES_ABOUT)
+        self.rule_entry = Adw.EntryRow(title=RULE_PROMPT, show_apply_button=True)
+        self.rule_entry.set_max_length(MAX_CHARS)
+        self.rule_entry.connect("apply", self._rule_added)
+        self.rule_entry.connect("entry-activated", self._rule_added)
+        self.rule_rows: list[Adw.ActionRow] = []
+        self._show_rules()
+
+        self.phone = Adw.SwitchRow(title="Phone", active=s.phone,
+                                   subtitle=f"{APP_NAME} may see and use your Android phone, plugged in by USB with USB "
+                                            "debugging on, from its next start. Banking, payments and passwords stay off limits.")
+        self.phone.connect("notify::active", lambda row, _: self._change(phone=row.get_active()))
+        devices = Adw.PreferencesGroup(title="Phone")
+        devices.add(self.phone)
+
         self.key_add = Gtk.Button(valign=Gtk.Align.CENTER)
         self.key_remove = Gtk.Button(label="Remove", valign=Gtk.Align.CENTER)
         self.key_row = Adw.ActionRow(title="Gemini API key")
@@ -151,12 +175,54 @@ class SettingsWindow(Adw.PreferencesWindow):
             shortcuts.add(row)
 
         page = Adw.PreferencesPage()
-        for group in (careful, listening, thinking, you, keys, shortcuts):  # what it may do without asking comes first
+        for group in (careful, self.yours, listening, thinking, you, devices, keys, shortcuts):  # what it may do comes first
             page.add(group)
         self.add(page)
         self._refresh()
 
         self.connect("close-request", self._closing)
+
+    def _show_rules(self) -> None:
+        """A row per rule, with how it was understood under it, then the place to add one."""
+        for row in [*self.rule_rows, *([self.rule_entry] if self.rule_entry.get_parent() else [])]:
+            self.yours.remove(row)
+        rules, understood = self.app.settings.rules, self.app.understood().rules
+        self.rule_rows = []
+        for i, (saved, rule) in enumerate(zip(rules, understood)):
+            row = Adw.ActionRow(title=saved["text"], use_markup=False, title_lines=0, subtitle_lines=0,
+                                subtitle=rule.caption if saved["on"] else f"Off. {rule.caption}")
+            row.add_css_class("ff-rule")
+            switch = Gtk.Switch(active=saved["on"], valign=Gtk.Align.CENTER)
+            switch.update_property([Gtk.AccessibleProperty.LABEL], [f"Use this rule: {saved['text']}"])
+            switch.connect("notify::active", lambda sw, _, i=i: self._rule_switched(i, sw.get_active()))
+            delete = Gtk.Button(icon_name="user-trash-symbolic", valign=Gtk.Align.CENTER, tooltip_text="Delete this rule")
+            delete.add_css_class("flat")
+            delete.update_property([Gtk.AccessibleProperty.LABEL], [f"Delete this rule: {saved['text']}"])
+            delete.connect("clicked", lambda _b, i=i: self._rule_deleted(i))
+            row.add_suffix(switch)
+            row.add_suffix(delete)
+            self.yours.add(row)
+            self.rule_rows.append(row)
+        self.yours.add(self.rule_entry)
+
+    def _rules_changed(self, rules: list[dict]) -> None:
+        self.app.set_rules(rules)
+        self._show_rules()
+
+    def _rule_added(self, row: Adw.EntryRow) -> None:
+        text = " ".join(row.get_text().split())[:MAX_CHARS]
+        row.set_text("")
+        if text:
+            self._rules_changed([*self.app.settings.rules, {"text": text, "on": True}])
+
+    def _rule_switched(self, i: int, on: bool) -> None:
+        rules = [dict(r) for r in self.app.settings.rules]
+        if i < len(rules) and rules[i]["on"] != on:
+            rules[i]["on"] = on
+            self._rules_changed(rules)
+
+    def _rule_deleted(self, i: int) -> None:
+        self._rules_changed([r for n, r in enumerate(self.app.settings.rules) if n != i])
 
     def show_mode(self, mode: str) -> None:
         self.mode.set_selected(list(MODES).index(mode))
@@ -181,6 +247,7 @@ class SettingsWindow(Adw.PreferencesWindow):
         self.model.set_visible(s.mode == "claude")
         self.speak.set_visible(s.mode == "claude")
         self.sounds.set_visible(s.mode == "claude")
+        self.wake.set_visible(s.mode == "claude" and s.live_listen)
         why = problem(s.speech_language, bool(self.cfg.api_key_source(vendor_for(s.speech_language))))
         why = why or ("" if has_player() else NO_PLAYER)
         self.speak.set_subtitle(f"{SPEAK_ABOUT}. {why}" if why else SPEAK_ABOUT)

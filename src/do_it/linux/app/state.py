@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass, field, fields
+from dataclasses import MISSING, dataclass, field, fields
 from pathlib import Path
 
 APP_NAME = "Do It"  # the one place the name the user reads is written: window titles, the island, the tray, the speed test
@@ -34,12 +34,17 @@ class Settings:
     speech_model: str = "base.en"
     speech_language: str = "en"
     live_listen: bool = False
+    wake_word: bool = False  # Always listening acts only on words that begin with the app's name: "Do it, open Firefox"
     speak_answers: bool = False
     sounds: bool = True  # short sounds when the mic opens, the words are heard, a task is done, fails or is stopped
     name: str = ""
     onboarded: bool = False  # the first-run screens were shown (or skipped) once; they do not come back
     consequences: str = ""  # "never", "ask" or "said" once the user has chosen; empty follows the config file, whose default is never
     quick_commands: bool = True  # exact commands ("scroll down", "press enter") run at once with no model turn; no UI, app.json only
+    rules: list = field(default_factory=list)  # the user's own rules: {"text": "Never open my WhatsApp", "on": true}
+    phone: bool = False  # Do It may see and use the user's Android phone over USB (config phone_enabled)
+    claude_session: str = ""  # Claude's conversation, which the next start resumes if it is recent; no UI
+    claude_session_at: float = 0.0  # time.time() its last request ended
 
     @classmethod
     def load(cls, path: Path) -> "Settings":
@@ -48,8 +53,10 @@ class Settings:
             data = json.loads(path.read_text())
         except (OSError, ValueError):
             return cls()
-        kinds = {f.name: type(f.default) for f in fields(cls)}
+        kinds = {f.name: type(f.default if f.default is not MISSING else f.default_factory()) for f in fields(cls)}
         settings = cls(**{k: v for k, v in data.items() if k in kinds and type(v) is kinds[k]})
+        settings.rules = [{"text": r["text"], "on": r.get("on", True)} for r in settings.rules if isinstance(r, dict)
+                          and type(r.get("text")) is str and r["text"].strip() and type(r.get("on", True)) is bool]
         if settings.mode not in MODES:
             settings.mode = "claude"
         if settings.speech_language not in LANGUAGES:

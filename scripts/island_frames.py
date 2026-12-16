@@ -7,12 +7,14 @@ attached its frame clock ticks about once a second.
     PYTHONPATH=src python scripts/island_frames.py [--seconds 12] [--scratch DIR]
 
 Prints median and p99 of the intervals between frames while a morph runs, per condition, against the target:
-median <= 17 ms, p99 <= 33 ms.
+median <= 17 ms, p99 <= 33 ms. First, a short run with WAYLAND_DEBUG proves the glass on that compositor's real
+connection: GTK's ext-background-effect-v1 object, the blur regions it sets as the capsule moves, no protocol error.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import shlex
 import shutil
 import subprocess
@@ -27,6 +29,54 @@ TARGET_MEDIAN_MS, TARGET_P99_MS = 17.0, 33.0
 FPS = 30
 
 
+def session(seconds: float, scratch: str | None, debug: bool = False) -> tuple[dict | None, str]:
+    """One headless KWin session running the child: (its results, its stderr). `debug`: with WAYLAND_DEBUG=client, so
+    stderr holds every request the island's connection sent."""
+    work = Path(tempfile.mkdtemp(prefix="f", dir=scratch))  # short: a socket path has 107 bytes
+    runtime, out = work / "run", work / "out.json"
+    runtime.mkdir(mode=0o700)
+    script = work / "session.sh"
+    script.write_text(f"#!/bin/sh\n{'WAYLAND_DEBUG=client ' if debug else ''}GDK_BACKEND=wayland GSK_RENDERER=cairo "
+                      f"PYTHONPATH={shlex.quote(str(ROOT / 'src'))} "
+                      f"exec {shlex.quote(sys.executable)} {shlex.quote(__file__)} --child {seconds} "
+                      f"> {shlex.quote(str(out))} 2> {shlex.quote(str(work / 'child.log'))}\n")
+    script.chmod(0o755)
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(work), "XDG_RUNTIME_DIR": str(runtime),
+           "XDG_CONFIG_HOME": str(work / "config")}
+    try:
+        subprocess.run(["dbus-run-session", "--", "kwin_wayland", "--virtual", "--width", "1920", "--height", "1080",
+                        "--socket", "if0", "--no-lockscreen", "--no-global-shortcuts", "--no-kactivities",
+                        "--exit-with-session", str(script)], env=env, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=seconds * 4 + 60)
+        lines = out.read_text().strip().splitlines() if out.exists() else []
+        log = (work / "child.log").read_text(errors="replace") if (work / "child.log").exists() else "no output"
+        return (json.loads(lines[-1]) if lines else None), log
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def blur_proof(log: str) -> dict:
+    """What the island's connection told the compositor about blur, from a WAYLAND_DEBUG=client log: the effect objects
+    (GTK makes one per surface), every blur region GTK set as the capsule moved (as bounding boxes), and whether the
+    compositor ever sent a protocol error."""
+    regions, rects, sizes = 0, [], set()
+    for line in log.splitlines():
+        if m := re.search(r"wl_region#\d+\.add\((-?\d+), (-?\d+), (\d+), (\d+)\)", line):
+            rects.append(tuple(map(int, m.groups())))
+        elif "set_input_region" in line or "set_opaque_region" in line:
+            rects = []
+        elif "set_blur_region" in line:
+            regions += 1
+            if rects and "(nil)" not in line:
+                x0, y0 = min(r[0] for r in rects), min(r[1] for r in rects)
+                sizes.add((max(r[0] + r[2] for r in rects) - x0, max(r[1] + r[3] for r in rects) - y0))
+            rects = []
+    return {"global": "ext_background_effect_manager_v1" in log and "capabilities(1)" in log,
+            "effects": log.count(".get_background_effect("), "set_blur_region": regions,
+            "settled sizes": sorted(s for s in sizes if s in ((440, 40), (520, 120), (52, 40))),
+            "protocol error": "wl_display#1.error(" in log or "Broken pipe" in log}
+
+
 def parent() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--seconds", type=float, default=12.0)
@@ -34,28 +84,12 @@ def parent() -> int:
     args = ap.parse_args()
     if shutil.which("kwin_wayland") is None:
         raise SystemExit("needs kwin_wayland for a headless compositor with a real frame clock")
-    work = Path(tempfile.mkdtemp(prefix="f", dir=args.scratch))  # short: a socket path has 107 bytes
-    runtime, out = work / "run", work / "out.json"
-    runtime.mkdir(mode=0o700)
-    session = work / "session.sh"
-    session.write_text(f"#!/bin/sh\nGDK_BACKEND=wayland GSK_RENDERER=cairo PYTHONPATH={shlex.quote(str(ROOT / 'src'))} "
-                       f"exec {shlex.quote(sys.executable)} {shlex.quote(__file__)} --child {args.seconds} "
-                       f"> {shlex.quote(str(out))} 2> {shlex.quote(str(work / 'child.log'))}\n")
-    session.chmod(0o755)
-    env = {"PATH": "/usr/bin:/bin", "HOME": str(work), "XDG_RUNTIME_DIR": str(runtime),
-           "XDG_CONFIG_HOME": str(work / "config")}
-    try:
-        subprocess.run(["dbus-run-session", "--", "kwin_wayland", "--virtual", "--width", "1920", "--height", "1080",
-                        "--socket", "if0", "--no-lockscreen", "--no-global-shortcuts", "--no-kactivities",
-                        "--exit-with-session", str(session)], env=env, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, timeout=args.seconds * 4 + 60)
-        lines = out.read_text().strip().splitlines() if out.exists() else []
-        if not lines:
-            sys.stderr.write((work / "child.log").read_text()[-3000:] if (work / "child.log").exists() else "no output")
-            return 1
-        results = json.loads(lines[-1])
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
+    proved, log = session(3.0, args.scratch, debug=True)
+    print(f"blur: {json.dumps(blur_proof(log))}{'' if proved else '  (the proof run did not finish)'}")
+    results, log = session(args.seconds, args.scratch)
+    if results is None:
+        sys.stderr.write(log[-3000:])
+        return 1
     surface = results.pop("surface")
     print(f"surface: {surface}")
     for name, r in results.items():

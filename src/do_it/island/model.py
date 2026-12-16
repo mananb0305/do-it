@@ -22,8 +22,8 @@ from dataclasses import dataclass, field, replace
 from typing import Callable, assert_never
 
 from ..ink.tag import now_doing
-from ..news import (Asking, Card, ChecksOff, Cut, Failed, Finished, Halted, Idle, IslandFacts, News, Note, Planned,
-                    Requested, Said, Speaking, Thinking, Voice, You)
+from ..news import (Asking, Card, ChecksOff, Cut, Failed, Finished, Halted, Idle, IslandFacts, News, Note, PhoneStatus,
+                    Planned, Requested, Said, Speaking, Thinking, Voice, You)
 
 LINGER_S = 4.0  # done and error stay at least this long,
 READ_WORD_S = 0.15  # and this much longer for every word past the first READ_FREE_WORDS (about 400 words a minute),
@@ -85,6 +85,7 @@ class IslandModel:
     ending: Ending | None = None  # DONE or FAILED
     speaking: bool = False
     checks_off: bool = False
+    phone: str = ""  # PhoneStatus.text
     hovered: bool = False  # the pointer is on the island
 
 
@@ -164,6 +165,8 @@ class Look:
     countdown: tuple[float, float] | None = None  # (shown, deadline) for the card's bar
     reviewing: bool = False  # the second look is on: the "Checking" mark
     checks_off: bool = False  # the striped "Checks off" mark, on every face while on
+    phone: str = ""  # the phone's status line, on every face; the panel shows it
+    heard: str = ""  # LISTENING: all the user has said so far (detail is its tail), so what is named reads right
 
     @property
     def shape(self) -> Shape:
@@ -242,6 +245,8 @@ def reduce(m: IslandModel, n: News | IslandFacts | Tick | Hover | Dismiss, at: f
             return replace(m, card=card)
         case ChecksOff(on):
             return replace(m, checks_off=on)
+        case PhoneStatus(text):
+            return replace(m, phone=text)
         case Tick():
             return replace(m, halt=m.halt if m.halt and m.halt.until > at else None,
                            ending=m.ending if m.ending and _up(m.ending, at) else None)
@@ -320,7 +325,7 @@ def look(m: IslandModel, now: float) -> Look:
     w, v = m.work, m.voice
     level = v.level if v.open else None
     stop = Button.STOP if m.speaking else Button.NONE
-    base = dict(level=level, speaking=m.speaking, checks_off=m.checks_off)
+    base = dict(level=level, speaking=m.speaking, checks_off=m.checks_off, phone=m.phone)
     if m.card is not None:
         c = m.card
         answers = (Button.NO | (Button.NONE if c.checking else Button.YES)) if c.answerable else Button.NONE
@@ -328,10 +333,10 @@ def look(m: IslandModel, now: float) -> Look:
                     live_from=c.shown + WAKE_S, countdown=(c.shown, c.deadline), reviewing=c.checking, **base)
     if m.halt is not None and m.halt.until > now:
         if m.halt.kind is Outcome.STOPPED:
-            return Look(Face.STOPPED, "Stopped", STOPPED_LINE, level=level, checks_off=m.checks_off)
-        return Look(Face.PAUSED, "Paused", PAUSED_LINE, level=level, checks_off=m.checks_off)
+            return Look(Face.STOPPED, "Stopped", STOPPED_LINE, level=level, checks_off=m.checks_off, phone=m.phone)
+        return Look(Face.PAUSED, "Paused", PAUSED_LINE, level=level, checks_off=m.checks_off, phone=m.phone)
     if v.partial:
-        return Look(Face.LISTENING, "Listening", tail(v.partial),
+        return Look(Face.LISTENING, "Listening", tail(v.partial), heard=v.partial,
                     buttons=stop | (Button.STOP if w else Button.NONE), **base)
     if w is not None:
         stop = Button.STOP
@@ -355,7 +360,7 @@ def look(m: IslandModel, now: float) -> Look:
         return Look(Face.SPEAKING, "Speaking", QUIET_HINT, buttons=Button.STOP, **base)
     if v.open:
         return Look(Face.DOT if v.hands_free else Face.LISTENING, "Listening", **base)
-    return replace(HIDDEN, checks_off=m.checks_off)
+    return replace(HIDDEN, checks_off=m.checks_off, phone=m.phone)
 
 
 def next_wake(m: IslandModel, now: float) -> float | None:

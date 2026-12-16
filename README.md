@@ -12,7 +12,7 @@
 <p align="center">
   <a href="docs/media/do-it-click-grid.mp4"><img src="docs/media/do-it-demo.gif" alt="Do It in a real-time, one-take recording: the user says &quot;click the lit square as fast as you can until the timer ends&quot;, Claude plans it in one turn, arms a standing order, and Do It clicks each new blue square by itself with no AI call per click." width="860"></a>
   <br>
-  <sub>One take, real time. <a href="docs/media/do-it-click-grid.mp4">Watch the full 82 s video with sound</a>: 712 clicks a minute, 0 misses, while screen-recording.<br>Recorded with an earlier build, where the status sat in a corner pill; it now lives in the island at the top centre.</sub>
+  <sub>One take, real time. <a href="docs/media/do-it-click-grid.mp4">Watch the full 82 s video with sound</a>: 712 clicks a minute, 0 misses, while screen-recording.<br>Recorded with an earlier build, where the status sat in a corner pill; it now lives in the island at the bottom centre.</sub>
 </p>
 
 <p align="center">
@@ -33,18 +33,21 @@ It is built for Hyprland first, works on other Wayland desktops and X11, and sto
   <img src="docs/media/do-it-island-faces.png" alt="The Do It island in seven states: Listening; Thinking, looking in Downloads; Typing lo-fi, step 2 of 3; Clicking by itself, 342 clicks; Done, opened Downloads; a red Stopped, nothing is held down; and a Waiting for you card asking Send this? with No and Yes buttons." width="860">
 </p>
 
-- **The island.** A capsule at the top centre of your screen shows what Do It is doing: your words as you say them, thinking, the step in progress and how far along it is, "Clicking by itself · N" while it repeats something, a Yes/No question before anything risky, done, and a red Stopped. Long answers wrap to a few lines and stay up long enough to read; hover to keep one open, click to dismiss it.
+- **The island.** A frosted-glass capsule at the bottom centre of your screen, just above the dock, shows what Do It is doing: your words as you say them (the apps and things you name in blue), thinking, the step in progress and how far along it is, "Clicking by itself · N" while it repeats something, a Yes/No question before anything risky, done, and a red Stopped. Long answers wrap to a few lines and stay up long enough to read; hover to keep one open, click to dismiss it.
 - **Your pointer stays free.** Do It draws its own yellow cursor that glides to each target and ripples when it clicks. Buttons in apps that support accessibility (GTK 4) are pressed directly, without touching your pointer. Everything else borrows your real pointer for a few milliseconds, once your hand is still, and puts it back exactly where you left it.
-- **Your Claude subscription is the brain.** By default Do It runs Claude Code on your own login and gives it three tools over MCP: look, act, stop. No API key. Switch to Gemini Live for a realtime voice that talks back.
+- **Your Claude subscription is the brain.** By default Do It runs Claude Code on your own login and gives it three tools over MCP: look, act, stop. No API key. Requests share one conversation, so "now open the second result" works; it starts fresh after 20 idle minutes or once it grows large, picks up again if you restart within 30 minutes, and asks "Keep going?" every 80 steps so a loop cannot use up your allowance. Switch to Gemini Live for a realtime voice that talks back.
 - **Speech in your language.** Deepgram for fast streaming English, Sarvam for Hindi, Gujarati, Marathi, Tamil, Telugu, Kannada, Bengali, Malayalam and Punjabi, or Whisper on your own machine with no key at all.
-- **Always listening, or push to talk.** Hold a key to talk, or leave the mic open and just speak. Talk while it works to steer it: "open Firefox... no, Chromium instead" cuts what it was doing and redirects.
-- **Fast from your last word.** Transcription starts during your pause, so the request leaves sooner, and simple commands skip the model entirely.
+- **Always listening, or push to talk.** Hold a key to talk, or leave the mic open and just speak. Coughs and stray words are dropped, and when it is idle only a request starts a task, not chatter in the room; turn on **Wake word** to make it wait for "Do It" ("stop" always works). Talk while it works to steer it: "open Firefox... no, Chromium instead" cuts what it was doing and redirects, and the moment you start talking its next act waits up to 1.5 s to hear you.
+- **Fast from your last word.** Transcription starts during your pause, so the request leaves sooner, and a short command such as "scroll down" goes after 300 ms of quiet.
 - **Instant simple commands.** "Scroll down", "switch to workspace 3", "close window", "new tab", "undo" run the moment the words are heard, with no model call.
+- **Click by name.** "Click Save" runs with no model, in under 50 ms from your words to the press, when exactly one control in the window in front has that name (GTK and Qt apps on Hyprland, and Chromium with accessibility on; `do-it doctor` says how). Say "show numbers" to badge every control, then "click 7". "Go to example.com" opens the page in the browser you use.
 - **Repeats by itself.** For one step done over and over (a click game, a key pressed on every change), the model arms a *standing order* and Do It watches the screen at up to 30 frames a second and acts with no model turn per action. That is how it reaches 875 clicks a minute.
 - **Knows your desk.** It reads your Hyprland binds, workspaces and windows, and opens or focuses apps by name ("open Spotify", "switch to Firefox") in one step instead of typing into a launcher.
 - **Draws to teach.** Ask how to do something and it circles, points, highlights and labels on screen, one step at a time, without clicking anything.
 - **Watches for a moment.** "Take the photo when we both smile" arms an order that asks a vision model about part of the screen and presses the shutter once it is true (needs a Gemini key).
-- **Doesn't click what moved.** Right before a click, Do It checks that the target still looks the way the model saw it; if the page shifted, it looks again instead of clicking the wrong thing.
+- **Doesn't click what moved.** Right before a click, Do It checks that the target still looks the way the model saw it; if the page shifted, it looks again instead of clicking the wrong thing. With Gemini Live a tool call sent twice still acts once, and a "done" after an act that changed nothing gets a note to check first.
+- **Your phone too.** Plug in an Android phone and turn on Phone in Settings: Do It taps, types and opens apps on it, copies a video from your laptop into its gallery, and keeps out of banking and payment apps. Sharing and posting wait for your Yes click, and every tap in a browser, gallery or video editor gets a second look. See [Phone](docs/linux.md#phone).
+- **Your rules, in your words.** Add "never open my WhatsApp" or "never open .env files" in Settings and it holds for every act, with both brains and on the phone; windows a rule covers are greyed out of every picture the model sees.
 - **Sounds and a launcher entry.** Soft sounds for listening, heard, done and stopped (switch them off in Settings), and `scripts/install_desktop_entry.sh` puts Do It in your app launcher.
 - **Careful by design.** A second model checks risky acts, sends and payments wait for your Yes, protected apps are never touched, and Do It's own windows are masked out of every screenshot the model sees. See [Safety](#safety-and-privacy).
 
@@ -147,9 +150,9 @@ Use the full path to `.venv/bin/do-it` if it is not on your `PATH`. `do-it app` 
 
 Without a Gemini key, risky acts by Claude are reviewed by a separate Claude session instead.
 
-**Settings** (from the panel or the tray) hold the brain, the Claude model, the speech language and engine, Always listening, Speak answers, your name for signing messages, and what to do before risky acts: **Never do it** (test mode, the default), **Ask me first**, or **Do it when I ask**. They are saved in `~/.do-it/app.json`, readable only by you.
+**Settings** (from the panel or the tray) hold the brain, the Claude model, the speech language and engine, Always listening and Wake word, Speak answers, your name for signing messages, your rules, the Phone switch, and what to do before risky acts: **Never do it** (test mode, the default), **Ask me first**, or **Do it when I ask**. They are saved in `~/.do-it/app.json`, readable only by you.
 
-**Advanced.** A TOML config file and `DO_IT_<FIELD>` environment variables set the rest, such as `protected_apps` (Konsole, Orca and Do It's own windows by default), `consequences`, `reviewer` and `review_timeout_s` (default 10), so a review that has not answered in 10 s counts as a no. See [docs/linux.md](docs/linux.md) and [docs/safety.md](docs/safety.md).
+**Advanced.** A TOML config file and `DO_IT_<FIELD>` environment variables set the rest, such as `protected_apps` (Konsole, Orca, Do It's own windows, password managers, polkit agents and pinentry by default; your list adds to these), `consequences`, `reviewer` and `review_timeout_s` (default 10), so a review that has not answered in 10 s counts as a no. See [docs/linux.md](docs/linux.md) and [docs/safety.md](docs/safety.md).
 
 ## Benchmarks
 
@@ -168,9 +171,9 @@ On one Linux laptop with Hyprland 0.57 and the Claude brain. Details and how to 
 Do It can see your screen and use your mouse and keyboard. It is built so you stay in charge.
 
 - **You can always stop it.** Esc twice or the island's Stop button ends everything and lets go of held keys (so does the talk key, with Always listening on). A click or key press of yours pauses it; your mouse can move freely while it works.
-- **Two checks before it acts.** Local rules refuse passwords, codes, card numbers and dangerous shell lines, and hold back the desktop's log-out, lock and kill keys. Anything they cannot settle goes to a second model from the other family (Gemini reviews Claude, Claude reviews Gemini).
+- **Two checks before it acts.** Local rules refuse passwords, codes, card numbers and dangerous shell lines, never type into a field accessibility marks as a password, refuse a click on a button accessibility names "Send" when the model called it "Archive", and hold back the desktop's log-out, lock and kill keys. Anything they cannot settle goes to a second model from the other family (Gemini reviews Claude, Claude reviews Gemini), including a web page whose site you did not name.
 - **Sends, deletes, payments and posts wait.** By default they never happen (test mode). Choose **Ask me first** and the island asks Yes or No; only a click on Yes counts, never speech. **Do it when I ask** lets a send through only when your own words ordered that one send.
-- **Protected apps.** Konsole, Orca and Do It's own windows are never clicked or typed into; add your own to `protected_apps`.
+- **Protected apps and your rules.** Konsole, Orca, Do It's own windows, password managers, polkit agents and pinentry prompts are never clicked or typed into; add your own to `protected_apps`, or write a rule in Settings.
 - **Your screen goes only to the brain you chose.** Screenshots go to Anthropic through Claude Code, or to Google for Gemini Live and the second look. Do It's island and cursor are masked out first, and the model is told to ignore them. There is no telemetry; logs stay in `~/.do-it/`.
 - **Keys stay out of logs.** Keys are read from the environment at call time; the Gemini key saved in Settings is stored in a file only you can read.
 

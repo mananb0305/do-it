@@ -106,8 +106,10 @@ class Mic:
 
 
 def stats(values: list[float]) -> str:
-    ms = [v * 1000 for v in values]
-    return f"median {statistics.median(ms):5.0f} ms  range {min(ms):5.0f} to {max(ms):5.0f} ms  (n={len(ms)})"
+    ms = sorted(v * 1000 for v in values)
+    p90 = ms[min(len(ms) - 1, math.ceil(0.9 * len(ms)) - 1)]
+    return (f"median {statistics.median(ms):5.0f} ms  p90 {p90:5.0f} ms  range {min(ms):5.0f} to {max(ms):5.0f} ms  "
+            f"(n={len(ms)})")
 
 
 def run_latency(args) -> None:
@@ -130,29 +132,39 @@ def run_latency(args) -> None:
         def post(self, *a, **k):
             pass
 
-        def new_task(self, started=None):
+        def new_task(self, started=None, text=""):
             pass
 
-        def steer(self, started):
-            pass
+        def steer(self, started, text=""):
+            return ""
 
         def end_task(self):
             pass
 
+        def warm_reviewer(self):
+            pass
+
+        def warm_screen(self):
+            pass
+
+        def screen_ready(self):
+            return False  # the request goes without a screen, at once
+
     log = work / "claude.log"
 
-    def line_with(text: str) -> float:
+    def line_with(text: str, after: float) -> float:
         import json
 
         end = time.monotonic() + 8
         while time.monotonic() < end:
             if log.exists():
                 for row in map(json.loads, log.read_text().splitlines()):
-                    if row["text"].endswith(text):
+                    if row["t"] > after and row["text"].endswith(text):
                         return row["t"]
             time.sleep(0.005)
         raise SystemExit(f"the fake claude never got {text!r}")
 
+    print(f"Transcript: {args.words!r}")
     print(f"SIMULATED. Real-time synthetic speech, {len(phrase())/AUDIO_RATE/2:.2f} s per phrase. "
           f"Service delays are assumptions: Deepgram finalize {args.finalize*1000:.0f} ms, "
           f"per-clip request {args.clip*1000:.0f} ms.")
@@ -162,7 +174,7 @@ def run_latency(args) -> None:
         log = work / f"{name}.log"
         os.environ["VL_LOG"] = str(log)
         ready, started, steered = [], [], []
-        words = [f"Open the browser {i}." for i in range(args.runs * 2)]
+        words = [args.words.format(i=i) for i in range(args.runs * 2)]
         server = FakeDeepgram(*words, delay=args.finalize) if name == "stream" else None
         mic, counter, arrived = Mic(), iter(words), queue.Queue()
 
@@ -182,21 +194,22 @@ def run_latency(args) -> None:
         hearing.start(heard)
         time.sleep(0.5)
 
-        def speak() -> tuple[float, str]:
+        def speak() -> tuple[float, str, float]:
+            begun = time.monotonic()
             mic.play(silence(0.3) + phrase() + silence(1.0))
             at, text = arrived.get(timeout=5)
-            return at - mic.last_voiced, text
+            return at - mic.last_voiced, text, begun
 
         for _ in range(args.runs):
-            lag, text = speak()
+            lag, text, begun = speak()
             ready.append(lag)
-            started.append(line_with(text) - mic.last_voiced)
+            started.append(line_with(text, begun) - mic.last_voiced)
             time.sleep(args.turn + 0.3)
         for _ in range(args.runs):
             runner.start("long task", None)
             time.sleep(0.2)
-            lag, text = speak()
-            steered.append(line_with(text) - mic.last_voiced)
+            lag, text, begun = speak()
+            steered.append(line_with(text, begun) - mic.last_voiced)
             time.sleep(args.turn + 0.3)
         hearing.close()
         runner.close()
@@ -275,6 +288,8 @@ def main() -> None:
     parser.add_argument("--finalize", type=float, default=0.15, help="assumed Deepgram finalize reply delay, s")
     parser.add_argument("--clip", type=float, default=0.6, help="assumed per-clip engine request time, s")
     parser.add_argument("--turn", type=float, default=4.0, help="how long the fake claude's turn runs, s")
+    parser.add_argument("--words", default="Open the browser {i}.",
+                        help="what the engines hear each time ({i}: the run's number), e.g. 'Scroll down.'")
     args = parser.parse_args()
     (run_pauses if args.pauses else run_latency)(args)
 

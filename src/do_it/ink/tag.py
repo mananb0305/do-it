@@ -67,18 +67,27 @@ class Placement:
     corner: str  # the sharp corner of the tag, the one nearest the pointer: tl, tr, bl or br
 
 
-def place(at: Point, size: tuple[float, float], area: Rect) -> Placement:
+def place(at: Point, size: tuple[float, float], area: Rect, avoid: Rect | None = None) -> Placement:
     """Where the tag's top-left corner goes for a pointer at `at`: below and to the right, flipped to the other side
-    of the pointer when it would leave `area`, and held inside it with EDGE to spare."""
+    of the pointer when it would leave `area`, and held inside it with EDGE to spare. `avoid` (the island, with its
+    shadow): a tag that would land on it goes above the pointer instead, and above the island when even that does."""
     w, h = size
     ax, ay, aw, ah = area
     px, py = at
     right = px + DX + w + EDGE <= ax + aw
     below = py + DY + h + EDGE <= ay + ah
     x = px + DX if right else px - 4 - w
-    y = py + DY if below else py - 6 - h
     x = max(ax + EDGE, min(x, ax + aw - w - EDGE))
-    y = max(ay + EDGE, min(y, ay + ah - h - EDGE))
+
+    def at_y(down: bool) -> float:
+        return max(ay + EDGE, min(py + DY if down else py - 6 - h, ay + ah - h - EDGE))
+
+    y = at_y(below)
+    if avoid is not None and not _apart((x, y, w, h), avoid, 0):
+        below = False
+        y = at_y(False)
+        if not _apart((x, y, w, h), avoid, 0):
+            y = max(ay + EDGE, avoid[1] - h - 6)
     return Placement(x, y, ("t" if below else "b") + ("l" if right else "r"))
 
 
@@ -90,11 +99,12 @@ def _apart(a: Rect, b: Rect, gap: float) -> bool:
             or a[1] + a[3] + gap <= b[1] or b[1] + b[3] + gap <= a[1])
 
 
-def dock(region: Rect, size: tuple[float, float], area: Rect) -> Placement | None:
+def dock(region: Rect, size: tuple[float, float], area: Rect, avoid: Rect | None = None) -> Placement | None:
     """Where the tag goes while a standing order watches `region`: just outside it, whatever the pointer does, because
     the screen is read by the app's own eyes and a tag over the cell that lights up would hide it. Centred above the
     region's top edge, else below its bottom edge, else beside it; always inside `area`. None when no side has room
-    (the region fills the screen): then there is no tag, and the pill says what the order is doing."""
+    (the region fills the screen): then there is no tag, and the pill says what the order is doing. A side that would
+    put it on `avoid` (the island) is no room either."""
     w, h = size
     ax, ay, aw, ah = area
     rx, ry, rw, rh = region
@@ -103,7 +113,7 @@ def dock(region: Rect, size: tuple[float, float], area: Rect) -> Placement | Non
                          (rx - DOCK_GAP - w, cy, "tr"), (rx + rw + DOCK_GAP, cy, "tl")):
         x = max(ax + EDGE, min(x, ax + aw - w - EDGE))
         y = max(ay + EDGE, min(y, ay + ah - h - EDGE))
-        if _apart((x, y, w, h), region, DOCK_GAP - 1):
+        if _apart((x, y, w, h), region, DOCK_GAP - 1) and (avoid is None or _apart((x, y, w, h), avoid, 0)):
             return Placement(x, y, corner)
     return None
 

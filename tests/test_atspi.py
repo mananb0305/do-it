@@ -179,6 +179,20 @@ class FakeBus:
             return (self.press_answer,)
         raise AssertionError(f"unexpected call {iface}.{method}")
 
+    def many(self, calls, timeout):
+        """atspi._many: the calls one by one, each result its reply or what it raised; over `timeout` raises."""
+        end, out = time.monotonic() + timeout, []
+        for c in calls:
+            if time.monotonic() > end:
+                raise TimeoutError
+            try:
+                out.append(self.m(*c, timeout=max(0.0, end - time.monotonic())))
+            except TimeoutError:
+                raise
+            except Exception as exc:
+                out.append(exc)
+        return out
+
 
 def client(**kw):
     c = {"class": "org.gnome.Editor", "initialClass": "org.gnome.Editor", "pid": 4242, "title": "Editor",
@@ -191,6 +205,7 @@ def client(**kw):
 def bus(monkeypatch):
     fake = FakeBus()
     monkeypatch.setattr(atspi, "_m", fake.m)
+    monkeypatch.setattr(atspi, "_many", fake.many)
     monkeypatch.setattr(atspi, "_pids", {})
     monkeypatch.setattr(atspi, "_kits", {})
     fake.desk = ([{"activeWorkspace": {"name": "1"}}], [client()])

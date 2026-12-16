@@ -447,6 +447,8 @@ class PanelWindow(Adw.ApplicationWindow):
         status = status_of(look, self.conversation, self.app.always_listening)
         self.status.show(status)
         self.status.checks.set_visible(look.checks_off)
+        self.status.phone.set_label(look.phone)
+        self.status.phone.set_visible(bool(look.phone))
         self._show_mic(look.level is not None)
         self.level.set_active(look.level is not None)
 
@@ -582,7 +584,9 @@ class StatusBar(Gtk.Box):
         stop.add_css_class("ff-stopbtn")
         self.stop = stop
         self.stop_revealer = Gtk.Revealer(child=stop, transition_type=Gtk.RevealerTransitionType.CROSSFADE)
-        for child in (mark, text, self.checks, self.stop_revealer):
+        self.phone = Gtk.Label(visible=False, valign=Gtk.Align.CENTER)
+        self.phone.add_css_class("dim-label")
+        for child in (mark, text, self.phone, self.checks, self.stop_revealer):
             self.append(child)
 
     def show(self, status: Status) -> None:

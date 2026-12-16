@@ -20,6 +20,9 @@ from ..providers.gemini_live import (
 from ..types import Frame, ToolSpec
 from .base import LiveEvent, Usage
 
+# Off until a real session shows the Live API takes image parts in a function response: no doc in this repo says so.
+ACT_FRAMES = False
+
 
 def usage_from(meta: dict[str, Any]) -> Usage:
     """`usageMetadata` -> Usage. Each turn bills the whole context window."""
@@ -51,6 +54,7 @@ class GeminiLiveBackend:
     max_fps = 1.0
     audio_rate = 16_000  # native rate; the API also resamples other rates
     prefers_crops = False  # frames are a video stream: keep them whole
+    act_frames = ACT_FRAMES
 
     def __init__(
         self,
@@ -114,8 +118,11 @@ class GeminiLiveBackend:
     async def send_text(self, text: str) -> None:
         await self.session.send_text(text)
 
-    async def send_tool_result(self, call_id: str, name: str, result: dict) -> None:
-        await self.session.send_tool_response([{"id": call_id, "name": name, "response": result}])
+    async def send_tool_result(self, call_id: str, name: str, result: dict, frame: Frame | None = None) -> None:
+        reply: dict[str, Any] = {"id": call_id, "name": name, "response": result}
+        if frame is not None:
+            reply["parts"] = [{"inlineData": {"mimeType": frame.mime, "data": frame.b64()}}]
+        await self.session.send_tool_response([reply])
 
     async def events(self) -> AsyncIterator[LiveEvent]:
         s = self.session

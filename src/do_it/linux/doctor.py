@@ -87,6 +87,56 @@ def _a11y_row() -> tuple[str, str, str]:
     return ("Accessibility", "ok", f"AT-SPI, {apps} app(s) publish their controls")
 
 
+CHROMIUM_FLAG = "--force-renderer-accessibility"
+
+
+def _chromium_pids(clients: list[dict] | None) -> list[int]:
+    """Processes of Chromium-family browsers: their windows on Hyprland, else their names in /proc."""
+    from pathlib import Path
+
+    from .launch import browser_kind
+
+    if clients is None:
+        from . import hyprland
+
+        path = hyprland.socket_path()
+        clients = hyprland.ask("j/clients", path) if path else None
+    if clients is not None:
+        return list(dict.fromkeys(c["pid"] for c in clients if browser_kind(c) == "chromium" and c.get("pid")))
+    pids = []
+    for comm in Path("/proc").glob("[0-9]*/comm"):
+        try:
+            if comm.read_text().strip() in ("chromium", "chrome", "brave", "vivaldi-bin", "msedge"):
+                pids.append(int(comm.parent.name))
+        except OSError:
+            continue
+    return pids
+
+
+def _flagged(pid: int) -> bool:
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return CHROMIUM_FLAG.encode() in f.read().split(b"\0")
+    except OSError:
+        return False
+
+
+def _chromium_row(clients: list[dict] | None = None, pages=None, enabled=None) -> tuple[str, str, str]:
+    """Whether a running Chromium or Chrome publishes its web pages over AT-SPI. Read-only: nothing is restarted."""
+    from .atspi import bus_enabled, web_pages
+
+    pages, enabled = pages or web_pages, enabled or bus_enabled
+    bus = "" if enabled() is not False else "; the accessibility bus is off (IsEnabled false)"
+    pids = _chromium_pids(clients)
+    if not pids:
+        return ("Chromium a11y", "not running", f"start it with {CHROMIUM_FLAG} for named web controls{bus}")
+    found = [pages(pid) for pid in pids]
+    if any(found):
+        return ("Chromium a11y", "ok", f"web pages are published ({sum(n or 0 for n in found)} page(s))")
+    flag = "with" if any(_flagged(p) for p in pids) else "without"
+    return ("Chromium a11y", "off", f"running {flag} {CHROMIUM_FLAG}; its web pages are not published{bus}")
+
+
 def _mic_row() -> tuple[str, str, str]:
     try:
         import sounddevice as sd
@@ -108,6 +158,10 @@ def checks() -> list[tuple[str, str, str]]:
         except Exception as exc:
             rows.append((fn.__name__.strip("_").replace("_row", "").title(), f"ERROR {exc}", ""))
     rows.append(_a11y_row())
+    try:
+        rows.append(_chromium_row())
+    except Exception as exc:
+        rows.append(("Chromium a11y", f"ERROR {exc}", ""))
     rows.append(_mic_row())
     return rows
 
@@ -151,6 +205,13 @@ def notes(rows: list[tuple[str, str, str]]) -> list[str]:
                    "accessibility on: busctl --user set-property org.a11y.Bus /org/a11y/bus org.a11y.Status "
                    "IsEnabled b true, then restart your apps (GNOME: gsettings set "
                    "org.gnome.desktop.interface toolkit-accessibility true).")
+    if by.get("Chromium a11y", ("", ""))[0] in ("off", "not running"):
+        bus = ("busctl --user set-property org.a11y.Bus /org/a11y/bus org.a11y.Status IsEnabled b true, and "
+               if "IsEnabled false" in by["Chromium a11y"][1] else "")
+        out.append(f"Chromium and Chrome publish their web pages to {APP_NAME} only when the accessibility bus is on "
+                   f"and they are started with {CHROMIUM_FLAG}. To opt in: {bus}add {CHROMIUM_FLAG} to the browser's "
+                   f"flags (on Arch, ~/.config/chromium-flags.conf), then restart the browser yourself; {APP_NAME} "
+                   f"never restarts it. Without it, clicks on web pages work from pixels only.")
     if by.get("Input control", ("", ""))[1].startswith("RemoteDesktop"):
         out.append("The first --live run on Wayland shows your desktop's screen-sharing and remote-control "
                    "dialog. Allow it once; the grant is remembered until you revoke it.")

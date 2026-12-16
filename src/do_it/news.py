@@ -118,6 +118,12 @@ class ChecksOff:
 
 
 @dataclass(frozen=True)
+class PhoneStatus:
+    """The phone's one status line (snapshot): "Phone connected", "Phone: no phone is connected"; "" for none."""
+    text: str
+
+
+@dataclass(frozen=True)
 class Cut:
     """Panel only: the user's words cut a batch short. `note` is the plain "Ran: ... Cut: ..." line."""
     note: str
@@ -136,7 +142,7 @@ class You:
 
 
 News = Union[Requested, Thinking, Planned, Said, Finished, Failed, Halted, Idle, Voice, Speaking, Asking, ChecksOff,
-             Cut, Note, You]
+             PhoneStatus, Cut, Note, You]
 Tell = Callable[[News], None]
 
 
@@ -176,6 +182,15 @@ def plain(line: str) -> str:
     if verb == "click" and (button := next((t for t in rest.split() if t in ("right", "middle")), None)):
         phrase = button.capitalize() + "-clicked"
     return f"{phrase} {label}" if label else phrase
+
+
+PHONE_KEYS = {"home": "Pressed Home", "back": "Pressed Back", "recents": "Pressed Recents"}
+
+
+def on_phone(line: str) -> str:
+    """`plain` for a line run on the phone: "Clicked Share on the phone", "Pressed Back on the phone"; "" as `plain`."""
+    said = PHONE_KEYS.get(line.strip().lower()) or plain(line)
+    return f"{said} on the phone" if said else ""
 
 
 def halted(t: Transition) -> Halted | None:

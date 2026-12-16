@@ -32,9 +32,10 @@ from ..types import Frame
 from . import desk as deskmod
 from . import review as rv
 from .intent import send_ask
-from .consequence import BREAKS, LINE_BREAK, Consequence, Where, WindowUnreadable, describe, unside
-from .rules import (FIELD_LABEL, Act, Deny, Escalate, NeedsWindow, Pass, Tier1, check, next_line, same_window, typed_piece,
-                    window_key)
+from .consequence import BREAKS, LINE_BREAK, Consequence, Control, Where, WindowUnreadable, describe, unside
+from .rules import (FIELD_LABEL, PASS, Act, Deny, Escalate, NeedsControl, NeedsWindow, Pass, Tier1, check, next_line, same_window,
+                    typed_piece, window_key, yours)
+from .user_rules import UserRules, refusal as broken
 
 log = logging.getLogger(__name__)
 _KEY = object()
@@ -256,7 +257,7 @@ def frame_point(cmd: Command) -> tuple[float, float] | None:
 
 def memo_key(e: Entry, crop: bytes | None) -> tuple:
     a = e.cmd.args
-    return (e.cmd.verb, e.cmd.raw if e.cmd.verb in ("type", "press") else a.get("target", ""), a.get("button"), a.get("count"),
+    return (e.cmd.verb, e.cmd.raw if e.cmd.verb in ("type", "press", "open") else a.get("target", ""), a.get("button"), a.get("count"),
             e.where.app, e.where.title, e.detail, e.asked_for, hashlib.blake2b(crop or b"", digest_size=8).digest())
 
 
@@ -278,6 +279,7 @@ class Safeguard:
         self.terminals: tuple[str, ...] | None = None
         self.typed: dict[str, str | None] = {}  # the shell line typed so far in each terminal window; in memory only
         self.checks_off = False  # the testing switch: set only by the app's settings window, and never saved
+        self.rules = UserRules()  # the user's own rules: swapped whole (use_rules), read for every act
         self.copied = False  # Do It copied or cut something during this request
         self.fielded: set[str] = set()  # windows where a field was clicked or typed in since; cleared by Tab and by other clicks
         self.recent = ""  # the characters typed in one field just now: in memory only, never logged or shown
@@ -308,6 +310,11 @@ class Safeguard:
     async def ready(self) -> None:
         if not self._learned.is_set():
             await asyncio.to_thread(self._learned.wait, LEARN_WAIT_S)
+
+    def use_rules(self, rules: UserRules) -> None:
+        """The user changed their rules: they hold from the next act, and no earlier yes from the second look stands."""
+        self.rules = rules
+        self.memo.clear()
 
     def heard(self, text: str) -> None:
         """The user spoke: what was judged before no longer holds."""
@@ -411,7 +418,8 @@ class Safeguard:
         self.reviewers.clear()
 
     def brief(self, items: list[rv.Item], actor: str) -> rv.Brief:
-        return rv.Brief(tuple(items), tuple(self.said), tuple(list(self.record.lines)[-rv.RECENT:]), actor)
+        return rv.Brief(tuple(items), tuple(self.said), tuple(list(self.record.lines)[-rv.RECENT:]), actor,
+                        self.rules.lines())
 
     def start(self, actor: str, entries: list[Entry]) -> list[asyncio.Future]:
         """Review these acts in one call. The reviews run on their own; each future holds one Review and never raises."""
@@ -487,6 +495,8 @@ class Safeguard:
         event is checked against. `window`: the guard's window the order is confined to, or None. Raises ValueError with
         a reason the model can act on."""
         m = Mapping.for_frame(example)
+        if window is not None and (r := self.rules.windows(window.names, window.title)):
+            raise ValueError(broken(r, f'The window there ("{window.title[:60]}") is one it covers'))
         where = Where(" ".join(window.names), window.title, window.id) if window else Where()
         if window is not None:
             region = (window.x - 2, window.y - 2, window.x + window.w + 2, window.y + window.h + 2)
@@ -545,6 +555,10 @@ class Gate:
     def read_where(self, cmd: Command, frame: Frame | None) -> Where:
         return Where()
 
+    def read_control(self, cmd: Command, frame: Frame | None) -> Control:
+        """What accessibility says this act lands on; unknown unless a subclass reads it. Never raises."""
+        return Control()
+
     def held_keys(self) -> set[str]:
         """The keys held down now."""
         return self.held
@@ -590,18 +604,21 @@ class Gate:
         finally:
             self.sg.awaiting -= 1
 
-    async def tier1(self, cmd: Command, frame: Frame | None, held: tuple[str, ...]) -> tuple[Tier1, Where | None]:
+    async def tier1(self, cmd: Command, frame: Frame | None, held: tuple[str, ...], rules=check) -> tuple[Tier1, Where | None]:
         act = Act(cmd, None, held, self.sg.know, self.tabbed(), self.sg.typed, self.sg.copied, frozenset(self.sg.fielded),
-                  self.sg.recent, self.sg.recent_in)
-        try:
-            return check(act), None
-        except NeedsWindow:
+                  self.sg.recent, self.sg.recent_in, self.sg.rules, None, tuple(self.sg.own))
+        where = None
+        while True:  # each fact is read once, so this ends
             try:
-                where = await asyncio.to_thread(self.read_where, cmd, frame)
-            except WindowUnreadable as exc:
-                return Deny(str(exc)), None
-            act.look(where)
-            return check(act), where
+                return rules(act) or PASS, where
+            except NeedsWindow:
+                try:
+                    where = await asyncio.to_thread(self.read_where, cmd, frame)
+                except WindowUnreadable as exc:
+                    return Deny(str(exc)), None
+                act.look(where)
+            except NeedsControl:
+                act.sense(await asyncio.to_thread(self.read_control, cmd, frame))
 
     async def assess(self, cmd: Command, frame: Frame | None = None) -> Assessment:
         return (await self.batch([(cmd, frame)]))[0]
@@ -677,8 +694,12 @@ class Gate:
         return v
 
     async def unchecked(self, cmd: Command, a: Assessment) -> Verdict:
-        """Checks off (a testing switch): no rule, no review, no question. A key is still bound to the window it was aimed
-        at, because InputPort sends it nowhere else; if the window cannot be read it is bound to none."""
+        """Checks off (a testing switch): no rule but the user's own, no review, no question. A key is still bound to the
+        window it was aimed at, because InputPort sends it nowhere else; if the window cannot be read it is bound to none."""
+        if self.sg.rules.blocks:  # the user's own rules hold with checks off too
+            t1, _ = await self.tier1(cmd, a.frame, tuple(sorted(self.held_keys())), yours)
+            if isinstance(t1, Deny):
+                return self.cleared(cmd, Verdict("deny", t1.reason, frame=a.frame), None)
         where = None
         if cmd.verb in ("type", "press") or cmd.verb == "hold" and cmd.args["key"] != "mouse":
             try:

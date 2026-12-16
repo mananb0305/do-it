@@ -46,8 +46,21 @@ CONFIG_PATHS = [
 
 # Do It's own windows (the app's overlay and panel) are protected too: it must never click its own Stop button.
 # dev.doit.app is the class they carry where a window cannot set its own. orca-ide is the Orca IDE.
+# Secrets apps too: a click in a password manager copies a password, and one in an authentication prompt (polkit,
+# pinentry, the keyring's prompter) allows what it asks. Each by its Wayland app id and its X11 class, lower case.
+SECRETS_APPS = (
+    "org.keepassxc.keepassxc", "keepassxc", "bitwarden", "com.bitwarden.desktop", "1password", "proton pass",
+    "proton-pass", "me.proton.pass", "org.gnome.seahorse.application", "seahorse",
+    "hyprpolkitagent", "org.hyprland.hyprpolkitagent", "org.kde.polkit-kde-authentication-agent-1",
+    "polkit-kde-authentication-agent-1", "polkit-gnome-authentication-agent-1", "lxpolkit",
+    "polkit-mate-authentication-agent-1", "pinentry", "pinentry-qt", "pinentry-qt5", "org.gnupg.pinentry-qt",
+    "org.gnupg.pinentry-qt5", "pinentry-gtk", "pinentry-gtk-2", "pinentry-gnome3", "pinentry-fltk", "pinentry-efl",
+    "gcr-prompter", "org.gnome.keyring.systemprompter")
 DEFAULT_PROTECTED_APPS = ("org.kde.konsole", "konsole", "orca-ide", "do-it-overlay", "do-it-panel",
-                          "dev.doit.app")
+                          "dev.doit.app", *SECRETS_APPS)
+# While a phone is enabled, scrcpy is its mirror: the phone is acted on only through its own channel (on="phone"),
+# never through that window. With the phone off, the laptop treats scrcpy as any other app.
+PHONE_PROTECTED_APPS = ("scrcpy",)
 
 
 @dataclass
@@ -65,7 +78,8 @@ class Config:
     ring_size: int = 8
     display: int = 0  # 0 = display under the cursor, else CGDirectDisplayID index (1-based)
     exclude_bundle_ids: list[str] = field(default_factory=list)
-    # Linux (KDE): live input never types into or clicks on these apps (KWin resource class or desktop file).
+    # Linux (KDE): live input never types into or clicks on these apps (KWin resource class or desktop file). A config
+    # file's list is added to DEFAULT_PROTECTED_APPS by load_config.
     protected_apps: list[str] = field(default_factory=lambda: list(DEFAULT_PROTECTED_APPS))
 
     # brain
@@ -96,6 +110,10 @@ class Config:
     live_provider: str = "gemini-live:gemini-4-live"
     grounder: str = "gemini-computer-use:gemini-3.5-flash-lite"  # "" = AX only
     live_silence_ms: int = 300  # end-of-speech silence before the live model answers
+
+    # phone (src/do_it/phone): an Android phone over USB adb, seen and touched through Do It's own scrcpy server
+    phone_enabled: bool = False  # off: nothing of do_it.phone is imported and no prompt mentions a phone
+    phone_max_size: int = 1600  # long edge, in pixels, of the phone picture the model sees and taps in
 
     # storage
     runs_dir: str = "runs"
@@ -173,6 +191,8 @@ def load_config(path: str | Path | None = None, overrides: dict[str, Any] | None
             setattr(cfg, f.name, _coerce(getattr(cfg, f.name), raw))
     if overrides:
         _apply(cfg, {k: v for k, v in overrides.items() if v is not None})
+    # A config's list adds to the defaults and never replaces them: an old list must not unprotect a new default.
+    cfg.protected_apps = list(dict.fromkeys([*DEFAULT_PROTECTED_APPS, *cfg.protected_apps]))
     return cfg
 
 

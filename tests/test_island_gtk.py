@@ -5,12 +5,22 @@ import textwrap
 from test_app_windows import APP, PAINTED, PREFIX, once
 from test_ink_gtk import broadway, needs_gtk  # noqa: F401
 
-from do_it.island.motion import GAP
+from do_it.island.motion import EDGE_GAP
 
 SCRIPT = APP + PREFIX + textwrap.dedent("""
     from do_it import news
-    from do_it.island import Button, Face
+    from do_it.island import Button, Face, Tick
     from do_it.island.motion import capsule_for
+
+    def glass():
+        # The widget whose CSS backdrop-filter makes GTK ask the compositor for blur: where it is, and if it is on.
+        v = app.island._view
+        if v.canvas is None:
+            return None
+        g = v.canvas.glass
+        ok, bounds = g.compute_bounds(v.canvas)
+        return {"on": g.get_child_visible(), "wide": g.has_css_class("wide"),
+                "rect": [bounds.get_x(), bounds.get_y(), bounds.get_width(), bounds.get_height()] if ok else None}
 
     def rgba(widget, x, y, opaque=True):
         # The colour at x, y; for a spot that should be painted, looked at again while Broadway is behind.
@@ -19,7 +29,7 @@ SCRIPT = APP + PREFIX + textwrap.dedent("""
                 found = rgba_at(widget, x, y)
             except AttributeError:  # nothing drawn at all yet
                 found = [0, 0, 0, 0]
-            if found[3] == 255:
+            if found[3] >= 200:  # glass: never quite opaque
                 break
         return found
 
@@ -39,7 +49,7 @@ SCRIPT = APP + PREFIX + textwrap.dedent("""
                 "region": None if v.region is None else list(vars(v.region).values()),
                 "fp drawn": None if fp.drawn is None else list(vars(fp.drawn).values()),
                 "fp bound": None if fp.bound is None else list(vars(fp.bound).values()),
-                "mapped": bool(v.window and v.window.get_visible())}
+                "mapped": bool(v.window and v.window.get_visible()), "glass": glass()}
 
     def go():
         Gtk.Settings.get_default().set_property("gtk-enable-animations", False)
@@ -47,18 +57,20 @@ SCRIPT = APP + PREFIX + textwrap.dedent("""
         tell(news.Requested("send hello"), news.Planned(('Clicked Compose', 'Typed "hello"')))
         v = app.island._view
         out["acting"] = snap()
-        out["screen"] = list(vars(v.screen.area).values()) + [v.screen.band]
+        out["screen"] = list(vars(v.screen.area).values()) + [v.screen.band, v.screen.bottom, v.screen.dock]
         out["size"] = list(v.size)
         d, board = v.drawn.rect, app.island.board
         out["refused"] = [board.refusal("mouse_down", (d.x + d.w / 2, d.y + d.h / 2)) is not None,
-                          board.refusal("mouse_down", (d.x + d.w / 2, d.y + d.h + 40)) is not None]
+                          board.refusal("mouse_down", (d.x + d.w / 2, d.y - 44)) is not None]
         out["masked"] = [list(vars(m).values()) for m in board.masked(time.monotonic())]
         out["origin"] = list(v.origin)
         out["window size"] = [v.window.get_width(), v.window.get_height()]
         out["focusable"] = [v.window.get_focusable(), v.window.get_can_focus(),
                             v.new.stop_button.get_focusable(), v.new.stop_button.get_focus_on_click()]
         out["title"] = [w.get_label() for w in walk(v.new) if isinstance(w, Gtk.Label)]
-        out["pill rgba"] = rgba(v.window, v.size[0] // 2 + 60, int(v.drawn.rect.y + v.drawn.rect.h / 2))
+        low = int(v.local(v.drawn.rect).y + v.drawn.rect.h - 5)  # inside the capsule, under its words
+        out["pill rgba"] = rgba(v.window, v.size[0] // 2, low)
+        out["pill bottom"] = v.drawn.rect.y + v.drawn.rect.h
         out["outside rgba"] = rgba(v.window, 2, v.size[1] - 2, opaque=False)
         v.new.stop_button.emit("clicked")
         out["stop"] = list(stops)
@@ -70,6 +82,9 @@ SCRIPT = APP + PREFIX + textwrap.dedent("""
         out["card buttons"] = [(b.get_label(), b.get_sensitive(), b.get_focusable()) for b in v.new.answers]
         pump(0.1)
         out["card"] = snap()
+        out["card bottom"] = v.drawn.rect.y + v.drawn.rect.h
+        wait(lambda: glass()["rect"][2] == 520, 3)  # Broadway's frame clock lays out about once a second
+        out["card glass"] = glass()
         pump(0.6)
         out["card buttons later"] = [b.get_sensitive() for b in v.new.answers]
         answered = []
@@ -84,38 +99,57 @@ SCRIPT = APP + PREFIX + textwrap.dedent("""
         listening = v.new
         app.island.fold([(time.monotonic(), news.Voice(True, True, partial="open firefox and then search for the "
                                                                           "weather in Ahmedabad tomorrow morning"))])
-        out["listening"] = [listening is v.new, v.new.detail.get_label(), v.new.detail.get_ellipsize().value_nick,
-                            app.island.look.face.value]
+        out["listening"] = [listening is v.new, v.new.detail.get_text(), v.new.detail.get_ellipsize().value_nick,
+                            app.island.look.face.value, v.new.detail.get_label()]
         tell(news.Requested("again"), news.Halted(True, "Esc twice"), news.Thinking(), news.Idle())
         out["stopped"] = snap()
-        out["stopped rgba"] = rgba(v.window, v.size[0] // 2 + 60, int(v.drawn.rect.y + v.drawn.rect.h / 2))
+        out["stopped rgba"] = rgba(v.window, v.size[0] // 2, int(v.local(v.drawn.rect).y + v.drawn.rect.h - 5))
         out["windows"] = len(Gtk.Window.list_toplevels())
+        app.island.fold([(time.monotonic() + 3600, Tick())])
+        pump(2.6)  # hidden, then unmapped UNMAP_S later
+        out["unmapped"] = snap()
 
     event_loop(go)
 """)
 
 
 @needs_gtk
-def test_broadway_the_island_draws_a_black_capsule_whose_input_region_is_the_capsule(broadway):
+def test_broadway_the_island_draws_a_light_glass_capsule_at_the_bottom_whose_input_region_is_the_capsule(broadway):
     r = once(broadway, SCRIPT)
     assert r["hidden"]["face"] == "hidden" and not r["hidden"]["mapped"], "no surface over a fullscreen app when idle"
     a = r["acting"]
     assert a["face"] == "acting" and a["mapped"]
     assert a["fp drawn"] is not None and a["fp bound"] is not None
     x, y, w, h = a["drawn"]
-    assert (w, h) == (460, 44) and y == r["screen"][1] + r["screen"][4] + GAP, "the pill below the band, top centre"
-    assert x + w / 2 == r["screen"][0] + r["screen"][2] / 2
-    assert r["refused"] == [True, False], "a press on the pill is refused, one below it is not"
+    sx, sy, sw, sh, band, bottom, dock = r["screen"]
+    assert dock is None and bottom == 0, "Broadway: no Hyprland, no dock"
+    assert (w, h) == (440, 40) and y + h == sy + sh - EDGE_GAP, "the pill above the bottom edge, bottom centre"
+    assert x + w / 2 == sx + sw / 2
+    assert r["refused"] == [True, False], "a press on the pill is refused, one above it is not"
     assert any(mx <= x and my <= y and mx + mw >= x + w and my + mh >= y + h for mx, my, mw, mh in r["masked"]), \
         "the capture masks the whole pill where it is now"
+    assert r["origin"][1] + r["size"][1] == sy + sh, "the surface sits on the bottom edge"
     lx, ly = x - r["origin"][0], y - r["origin"][1]
     rx, ry, rw, rh = a["region"]
     assert rx <= lx and ry <= ly and rx + rw >= lx + w and ry + rh >= ly + h, "the whole capsule takes the pointer"
     assert lx - rx < 4 and ly - ry < 4 and rx + rw - lx - w < 4 and ry + rh - ly - h < 4, "and nothing else does"
     assert r["window size"] == r["size"], "the surface keeps its fixed size"
-    assert r["pill rgba"][:3] == [11, 11, 12] and r["pill rgba"][3] == 255, "black capsule"
+    red, green, blue, alpha = r["pill rgba"]
+    assert min(red, green, blue) >= 225 and alpha >= 230, ("light glass, frosted (no compositor blur here)", r["pill rgba"])
     assert r["outside rgba"][3] == 0, "the rest of the surface is clear"
     assert "Clicking Compose" in r["title"] and "1/2" in r["title"]
+
+
+@needs_gtk
+def test_broadway_the_glass_widget_that_asks_for_blur_is_exactly_the_drawn_capsule(broadway):
+    r = once(broadway, SCRIPT)
+    ox, oy = r["origin"]
+    for name, wide in (("acting", False), ("card", True), ("stopped", False)):
+        x, y, w, h = r[name]["drawn"]
+        seen = r["card glass"] if name == "card" else r[name]["glass"]
+        assert seen == {"on": True, "wide": wide, "rect": [x - ox, y - oy, w, h]}, (name, seen)
+    assert r["hidden"]["glass"] is None or not r["hidden"]["glass"]["on"]
+    assert not r["unmapped"]["glass"]["on"] and not r["unmapped"]["mapped"], "hidden: no blur asked for"
 
 
 @needs_gtk
@@ -132,21 +166,23 @@ def test_broadway_the_island_never_takes_focus_and_its_buttons_call_its_intents(
 @needs_gtk
 def test_broadway_the_words_being_said_change_in_place_with_no_fade_and_the_latest_stay_in_sight(broadway):
     r = once(broadway, SCRIPT)
-    same, label, ellipsize, face = r["listening"]
+    same, text, ellipsize, face, markup = r["listening"]
     assert face == "listening" and same, "a new word swaps no face: a fade per word flickers"
-    assert label.endswith("tomorrow morning") and label.startswith("…")
+    assert text.endswith("tomorrow morning") and text.startswith("…")
     assert ellipsize == "start", "what does not fit is cut from the oldest words"
+    assert '<span foreground="#2f6bff">weather</span>' in markup, "what to search for, in the accent"
 
 
 @needs_gtk
-def test_broadway_long_text_never_widens_the_capsule_and_a_stop_is_red_and_held(broadway):
+def test_broadway_long_text_never_widens_the_capsule_the_card_grows_up_and_a_stop_is_red_glass_and_held(broadway):
     r = once(broadway, SCRIPT)
-    assert r["long"]["drawn"][2:] == [460, 44] and r["long width"] <= 460
-    assert r["card"]["face"] == "asking" and r["card"]["drawn"][2:] == [560, 120]
+    assert r["long"]["drawn"][2:] == [440, 40] and r["long width"] <= 440
+    assert r["card"]["face"] == "asking" and r["card"]["drawn"][2:] == [520, 120]
+    assert r["card bottom"] == r["pill bottom"] and r["card"]["drawn"][1] < r["acting"]["drawn"][1], "grown upward"
     assert r["done"]["face"] == "done"
     assert r["stopped"]["face"] == "stopped", "the runner's late Thinking and Idle do not take the stop away"
-    red = r["stopped rgba"]
-    assert red[0] > 200 and red[1] < 90 and red[2] < 90, r
+    red, green, blue, alpha = r["stopped rgba"]
+    assert red > 230 and red - green > 18 and red - blue > 18 and alpha > 200, ("soft red glass", r["stopped rgba"])
 
 
 HOSTILE = SCRIPT.replace("ui.layer_shell = LayerShell", "ui.layer_shell = LayerShell\n"
@@ -158,9 +194,9 @@ HOSTILE = SCRIPT.replace("ui.layer_shell = LayerShell", "ui.layer_shell = LayerS
 @needs_gtk
 def test_broadway_the_island_keeps_its_size_and_colours_under_a_hostile_gtk_css(broadway):
     r = once(broadway, HOSTILE)
-    assert r["acting"]["drawn"][2:] == [460, 44]
-    assert r["pill rgba"][:3] == [11, 11, 12] and r["outside rgba"][3] == 0
-    assert r["long width"] <= 460
+    assert r["acting"]["drawn"][2:] == [440, 40]
+    assert min(r["pill rgba"][:3]) >= 225 and r["outside rgba"][3] == 0
+    assert r["long width"] <= 440
 
 
 REPLY = ("The three biggest videos are holiday-2025.mp4 at 4.2 GB, trip.mkv at 3.1 GB and wedding-raw.mov at 2.8 GB. "
@@ -197,7 +233,8 @@ LONG = APP + PREFIX + textwrap.dedent(f"""
                 "bound": [bound.x, bound.y, bound.w, bound.h],
                 "refused low": board.refusal("mouse_down", (d.x + 30, d.y + d.h - 6)) is not None,
                 "masked": [list(vars(m).values()) for m in board.masked(time.monotonic())],
-                "size": list(v.size), "window": [v.window.get_width(), v.window.get_height()]}}
+                "size": list(v.size), "window": [v.window.get_width(), v.window.get_height()],
+                "origin": list(v.origin)}}
 
     def go():
         Gtk.Settings.get_default().set_property("gtk-enable-animations", False)
@@ -246,7 +283,7 @@ def test_broadway_a_long_done_grows_the_island_and_shows_every_word_up_to_the_li
     from do_it.linux.app.island import WRAP_W
 
     r = once(broadway, LONG)
-    assert r["short"]["drawn"][2:] == [460, 44] and not r["short"]["ellipsized"], "a short Done stays the pill"
+    assert r["short"]["drawn"][2:] == [440, 40] and not r["short"]["ellipsized"], "a short Done stays the pill"
     for name in ("long", "hindi", "error"):
         f = r[name]
         assert f["face"] == ("error" if name == "error" else "done")
@@ -273,7 +310,8 @@ def test_broadway_a_long_done_grows_the_island_and_shows_every_word_up_to_the_li
         assert f["refused low"], "the agent's press on the expanded capsule's bottom is refused"
         assert any(mx <= x and my <= y and mx + mw >= x + w and my + mh >= y + h for mx, my, mw, mh in f["masked"])
         assert f["window"] == f["size"] == r["short"]["size"], "the surface never resizes"
-        assert y + h + 10 <= f["size"][1], "the tallest capsule and its shadow fit the fixed surface"
+        assert y - f["origin"][1] >= 10, "the tallest capsule and its shadow fit the fixed surface"
+        assert y + h == r["short"]["drawn"][1] + r["short"]["drawn"][3], "grown up from the pill's bottom edge"
 
 
 @needs_gtk

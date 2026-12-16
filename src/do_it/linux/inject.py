@@ -225,7 +225,8 @@ def make_live_backend():
     return backend
 
 
-def make_guard(protected=None):
+def make_guard(protected=None, rules=None):
+    """`rules`: () -> the user's own rules (safety/user_rules.py), read for every event."""
     from . import desktop
 
     desk = desktop()
@@ -236,4 +237,4 @@ def make_guard(protected=None):
     from .guard import Guard, KWinDesk
     from .hyprland import HyprDesk
 
-    return Guard(protected, desk=HyprDesk() if desk == "hyprland" else KWinDesk())
+    return Guard(protected, desk=HyprDesk() if desk == "hyprland" else KWinDesk(), rules=rules)

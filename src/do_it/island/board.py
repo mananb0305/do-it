@@ -23,7 +23,7 @@ LAG_S = 0.12  # a frame grabbed at t may show the island as it was up to this lo
 #               PipeWire buffer age); the mask covers every bound live in [t - LAG_S, t]
 KEEP_S = 0.5  # history kept; > LAG_S with room for a late capture thread
 POINTER_KINDS = frozenset({"mouse_down", "mouse_drag", "scroll"})  # what can land on the island; moves and ups cannot
-REFUSAL = ("that point is under Do It's own status island (the grey box at the top of your screenshots); it takes "
+REFUSAL = ("that point is under Do It's own status island (the grey box at the bottom of your screenshots); it takes "
            "no input from you")
 
 
@@ -56,7 +56,7 @@ class IslandBoard:
 
     def refusal(self, kind: str, at: Point | None) -> str | None:
         """Why the agent may not post this pointer event, or None: presses, drags and scrolls inside the current bound.
-        A backstop: the model never sees what is under the island, and while it works the island sits in the bar."""
+        A backstop: the model never sees what is under the island, a small pill at the bottom centre while it works."""
         bound = self.now.bound
         if kind in POINTER_KINDS and at is not None and bound is not None and bound.contains(at):
             return REFUSAL

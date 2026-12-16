@@ -1,5 +1,5 @@
 """The Do It desktop app: a libadwaita application with a tray icon, a status
-island at the top centre, a prompt panel and settings.
+island at the bottom centre, a prompt panel and settings.
 
 GTK runs on the main thread. Runner, session and voice news arrive on other
 threads through one inbox (`tell`, `emit`) drained by one GLib idle. Everything the user can do is a Gio
@@ -34,6 +34,7 @@ from ...config import load_config  # noqa: E402
 from ...control import Cause, Interrupt, Source  # noqa: E402
 from ... import news  # noqa: E402
 from ...island import Look  # noqa: E402
+from ...safety.user_rules import UserRules, compile_rules  # noqa: E402
 from . import AUDIO_RATE, Failed, Heard, OnEvent, Runner, Said, Voice  # noqa: E402
 from .desk import Hypr, active_window, give_back_focus, island_screen  # noqa: E402,F401
 from .state import APP_ID, APP_NAME, CONSEQUENCES, LANGUAGES, Settings, settings_path  # noqa: E402,F401
@@ -230,6 +231,8 @@ class Backends(Protocol):
 
     def checks_off(self, value: bool) -> None: ...
 
+    def rules(self, value: UserRules) -> None: ...
+
     def close(self) -> None: ...
 
 
@@ -248,10 +251,12 @@ class RealBackends:
         self.island = None  # the app's IslandBoard, for the host built later
         self.aimed: Callable[[], None] | None = None  # wakes the cursor's layer as the cursor sets off, any thread
         self.on_partial: Callable[[str], None] = lambda text: None  # what the user is saying, for the island
+        self.keep: Callable[[str, float], None] = lambda session, at: None  # saves Claude's conversation, any thread
         self.meter = MicMeter()  # the island's bars follow it
         self.mic_factory = self.meter.wrap(mic_factory or Mic)
         self.host = None
         self.off = False  # the testing switch, for a host built later
+        self.mine: UserRules | None = None  # the user's own rules, for a host built later
         self.runners: dict[str, Runner] = {}
         self.voices: dict[str, Voice] = {}
         self.speaker = Speaker(popen)
@@ -271,8 +276,9 @@ class RealBackends:
                 voice = LiveMic(self.heard, self.mic_factory, muted=self.speaker.audible)
             elif s.live_listen:
                 voice = make_hearing(s.speech_model or "base.en", notice, language=s.speech_language,
-                                     mic_factory=self.mic_factory, muted=self.muted, on_speech=self.hush, ear=self,
-                                     on_partial=lambda text: self.on_partial(text))
+                                     mic_factory=self.mic_factory, muted=self.muted, on_speech=self.speech_began,
+                                     ear=self, on_partial=lambda text: self.on_partial(text), gate=self.heed,
+                                     on_quiet=self.unhold)
             else:
                 voice = PushToTalk(make_transcriber(s.speech_model or "base.en", language=s.speech_language,
                                                     on_notice=notice), self.mic_factory)
@@ -305,6 +311,29 @@ class RealBackends:
         """The user began to speak into a mic that was not muted: a gap in the answer, so cut the rest of it."""
         if self.speaking():
             self.speaker.stop()
+
+    def speech_began(self) -> None:
+        """Hands-free: the user began to speak. Cut Do It's voice, and hold a batch that is acting before its next line
+        until the words are made out: a correction then cuts it before that line, not after."""
+        self.hush()
+        if self.host is not None:
+            self.host.hold()
+
+    def unhold(self) -> None:
+        """The speech that held the batch came to nothing: the batch goes on."""
+        if self.host is not None:
+            self.host.unhold()
+
+    def heed(self, text: str) -> str | None:
+        """What Always listening acts on of `text`, or None to ignore it (listening.heed)."""
+        from .listening import heed
+
+        runner = self.runners.get(self.settings.mode)
+        kept, why = heed(text, steering=bool(runner and runner.busy), language=self.settings.speech_language,
+                         named=self.settings.wake_word)
+        if kept is None:
+            log.info("ignored what was heard, as %s: %r", why, text)
+        return kept
 
     def muted(self) -> bool:
         """The hands-free mic hears silence while Do It's voice is in the room, except for a `when heard` order,
@@ -344,7 +373,7 @@ class RealBackends:
 
         if mode not in self.runners:
             self.host = self.host or Host(on_escape=self.escaped, ink=self.ink, tell=self.tell, island=self.island,
-                                          aimed=self.aimed)
+                                          aimed=self.aimed, phone=self.settings.phone)
             self.host.session.hands_free = self.hands_free
             s = self.settings
             lend_key(self.host.cfg, s.gemini_api_key)
@@ -352,7 +381,11 @@ class RealBackends:
                 self.host.cfg.consequences = s.consequences
             if self.off:
                 self.host.session.safeguard.checks_off = True
-            self.runners[mode] = (ClaudeRunner(self.host, self.on_event, s.claude_model or None, s.name, s.quick_commands) if mode == "claude"
+            if self.mine is not None:
+                self.host.session.safeguard.use_rules(self.mine)
+            self.runners[mode] = (ClaudeRunner(self.host, self.on_event, s.claude_model or None, s.name, s.quick_commands,
+                                               (s.claude_session, s.claude_session_at), lambda *kept: self.keep(*kept))
+                                  if mode == "claude"
                                   else LiveRunner(self.host, self.on_event, api_key=s.gemini_api_key or None,
                                                   on_audio=self.speaker.play, on_reply_end=self.speaker.next_turn,
                                                   user=s.name))
@@ -391,6 +424,13 @@ class RealBackends:
         if self.host and self.host.session:
             self.host.session.safeguard.checks_off = value
 
+    def rules(self, value: UserRules) -> None:
+        """The user's own rules. The safeguard, the guard and the mask read them for every act and frame, and Claude is
+        told them with its next request, so a change holds from the next act; a host built later starts with them."""
+        self.mine = value
+        if self.host and self.host.session:
+            self.host.session.safeguard.use_rules(value)
+
     def close(self) -> None:
         for voice in self.voices.values():
             voice.close()
@@ -426,6 +466,7 @@ class DoItApp(Adw.Application):
         self._tag_eyes: tuple | None = None  # (session, its HostSource)
         self._backends: Backends | None = None
         self.checks_off = False  # the testing switch: in memory only, so every start begins with checks on
+        self.known: list | None = None  # the apps of this desk the user's rules are read against, read once when needed
         self._make_backends, self._make_tray = backends, make_tray
         self._inbox: list[tuple[float, tuple[str, str] | None, object, int | None]] = []
         self._inbox_lock = threading.Lock()
@@ -684,6 +725,8 @@ class DoItApp(Adw.Application):
         if self._backends is None:
             try:
                 self._backends = self._make_backends(self.settings, self.emit, self.audio, self.ink)
+                if hasattr(self._backends, "rules"):
+                    self._backends.rules(self.understood())
                 if hasattr(self._backends, "tell"):
                     self._backends.tell = self.tell
                     self._backends.chimes = self.chimes
@@ -693,6 +736,8 @@ class DoItApp(Adw.Application):
                     meter.on_level = self.heard_level
                 if hasattr(self._backends, "on_partial"):
                     self._backends.on_partial = self.heard_partial
+                if hasattr(self._backends, "keep"):
+                    self._backends.keep = self.keep_session
                 if self.checks_off:
                     self._backends.checks_off(True)
             except Exception as exc:
@@ -1012,6 +1057,40 @@ class DoItApp(Adw.Application):
         if self._backends:
             self._backends.checks_off(off)
         self.tell(news.ChecksOff(off))
+
+    def understood(self) -> UserRules:
+        """The user's rules, as Do It understands them on this desk."""
+        if self.known is None and self.settings.rules:
+            from ..launch import known_apps
+
+            self.known = known_apps()
+        phone = getattr(getattr(getattr(self._backends, "host", None), "session", None), "phone", None)
+        extra = []
+        if phone is not None and phone.apps:
+            from ...phone.apps import known
+
+            extra = known(phone.apps)
+        return compile_rules(self.settings.rules, [*(self.known or ()), *extra])
+
+    def set_rules(self, rules: list[dict]) -> UserRules:
+        """The user's own rules ({"text", "on"}). Called only by the settings window; they hold from the next act, with
+        no restart, so the brains are not rebuilt."""
+        self.settings.rules = [{"text": r["text"], "on": bool(r.get("on", True))} for r in rules]
+        self.settings.save(self.path)
+        understood = self.understood()
+        if self._backends and hasattr(self._backends, "rules"):
+            self._backends.rules(understood)
+        return understood
+
+    def keep_session(self, session: str, at: float) -> None:
+        """Claude's conversation, from any thread: saved for the next start of the app, which resumes it if recent."""
+        GLib.idle_add(self._keep_session, session, at)
+
+    def _keep_session(self, session: str, at: float) -> bool:
+        if (self.settings.claude_session, self.settings.claude_session_at) != (session, at):
+            self.settings.claude_session, self.settings.claude_session_at = session, at
+            self.settings.save(self.path)
+        return GLib.SOURCE_REMOVE
 
     def change(self, **values: str | bool) -> None:
         """Save new settings. The brains read them when built, so drop the built ones."""

@@ -895,3 +895,130 @@ def test_a_click_is_not_sent_early_and_the_offline_model_never_is():
     assert Hearing(LocalSTT(model_factory=lambda *a, **k: None).transcribe).early is False
     assert Hearing(stt).early is True
     hearing.close()
+
+
+# ----------------------------------------------------- junk, the request check and the end of a whole command
+
+
+def test_whispers_words_for_a_cough_never_become_a_request_and_the_speech_is_reported_as_come_to_nothing():
+    quiet = []
+    hearing, mic, stt, heard = listen("Thank you.", "you", "[BLANK_AUDIO]", "Stop.", on_quiet=lambda: quiet.append(1))
+    mic.feed((tone(0.5) + silence(0.3)) * 4)
+    assert heard.get(timeout=3).text == "Stop."
+    nothing_more(heard)
+    assert len(quiet) == 3  # the three that came to nothing; the request is not one
+
+
+def test_the_engine_decides_what_is_junk_whisper_on_this_computer_but_deepgram_heard_it_said():
+    assert Hearing(LocalSTT(model_factory=lambda *a, **k: None).transcribe).engine == "whisper"
+    stream = FakeStream("Thank you.")
+    hearing, mic, stt, heard = listen("Thank you.", stream=stream)
+    mic.feed(tone(0.5) + silence(0.3))
+    assert heard.get(timeout=3).text == "Thank you."  # streamed: Deepgram's words, and it does not make that up
+    stream.fail = True  # the clip goes to the per-clip engine, which is Whisper's habits here
+    mic.feed(tone(0.5) + silence(0.3))
+    nothing_more(heard, 0.3)
+
+
+def test_junk_after_a_held_clause_is_not_joined_to_it():
+    hearing, mic, stt, heard = listen("Write to Jev and", "Thank you.", "say hi.")
+    mic.feed(tone(0.5) + silence(0.15) + tone(0.5) + silence(0.15) + tone(0.5) + silence(0.15))
+    assert heard.get(timeout=3).text == "Write to Jev and say hi."
+
+
+def test_the_gate_has_the_last_word_and_what_it_ignores_leaves_the_island_and_is_reported():
+    quiet, seen = [], []
+
+    def gate(text):
+        seen.append(text)
+        return None if text.startswith("She") else text.upper()
+
+    mic, shown = StreamMic(), Shown()
+    hearing = Hearing(Script("She said click it.", "Open it."), mic_factory=mic, short_ms=SHORT, long_ms=LONG,
+                      gate=gate, on_quiet=lambda: quiet.append(1), on_partial=shown)
+    heard = queue.Queue()
+    hearing.start(heard.put)
+    mic.feed(tone(0.5) + silence(0.3))
+    assert wait_for(lambda: quiet) and heard.empty() and "She said click it." not in shown.texts
+    mic.feed(tone(0.5) + silence(0.3))
+    assert heard.get(timeout=3).text == "OPEN IT."
+    assert seen == ["She said click it.", "Open it."] and len(quiet) == 1
+
+
+def test_a_held_clause_the_gate_ignores_once_the_long_pause_ends_is_reported_too():
+    quiet = []
+    hearing, mic, stt, heard = listen("my brother went home", gate=lambda text: None, on_quiet=lambda: quiet.append(1))
+    mic.feed(tone(0.5) + silence(0.3))
+    assert wait_for(lambda: quiet) and heard.empty()
+
+
+class Interim:
+    """A stream whose words so far are known as soon as audio is sent, as Deepgram's interim results are."""
+
+    def __init__(self, words):
+        self.words, self.closed = words, 0
+
+    def begin(self):
+        outer = self
+
+        class Utterance:
+            show = ear = None
+
+            def send(self, pcm):
+                if self.show and any(pcm):
+                    self.show(self, outer.words)
+
+            def finalize(self):
+                pass
+
+            def finish(self):
+                return outer.words
+
+        return Utterance()
+
+    def close(self):
+        self.closed += 1
+
+
+@pytest.mark.parametrize("words, closes_at_ms", [("Scroll down.", 300), ("stop", 300), ("Open the browser.", 400),
+                                                 ("Click save and", 400)])
+def test_a_whole_command_closes_at_three_quarters_of_the_short_silence_and_anything_else_at_the_short_silence(
+        words, closes_at_ms):
+    hearing, mic, stt, heard = listen(stream=Interim(words), short_ms=400, long_ms=900)
+    mic.feed(tone(0.5) + silence(closes_at_ms / 1000 - 0.05))
+    assert heard.empty() and not wait_for(lambda: not heard.empty(), 0.15)  # one chunk short of the close
+    mic.feed(silence(0.05))
+    if words == "Click save and":  # closed, but it cannot end on "and": it waits for the long pause
+        assert not wait_for(lambda: not heard.empty(), 0.2)
+    assert heard.get(timeout=3).text == words
+    hearing.close()
+
+
+def test_a_held_clause_keeps_a_whole_command_after_it_from_closing_early():
+    hearing, mic, stt, heard = listen(stream=Interim("scroll down"), short_ms=400, long_ms=900)
+    hearing._rec[1].held = ("Write to Jev and", hearing.epoch)  # as the worker holds it
+    mic.feed(tone(0.5) + silence(0.3))
+    assert not wait_for(lambda: not heard.empty(), 0.2)
+    hearing.close()
+
+
+def test_an_unpunctuated_command_from_a_per_clip_engine_goes_at_once_without_the_long_wait():
+    hearing, mic, stt, heard = listen("scroll down", "Click save and.", "Open it.")
+    mic.feed(tone(0.5) + silence(0.15))
+    t0 = time.monotonic()
+    assert heard.get(timeout=3).text == "scroll down"
+    assert time.monotonic() - t0 < (LONG - SHORT) / 1000 / 2
+    mic.feed(tone(0.5) + silence(0.15))  # a full stop after "and" is the engine's guess: the sentence goes on
+    assert not wait_for(lambda: not heard.empty(), 0.15)
+    mic.feed(tone(0.5) + silence(0.15))
+    assert heard.get(timeout=3).text == "Click save and. Open it."
+
+
+def test_an_early_clip_that_is_back_and_is_a_whole_command_closes_the_utterance_early():
+    stt = Timed(delay=0.0, answers={0.5: "Scroll down."})
+    hearing, mic, shown, heard = hearing_shown(stt=stt)
+    mic.feed(tone(0.5) + silence(0.25))  # the clip goes at 250 ms
+    assert wait_for(lambda: hearing._rec[1].early is not None and hearing._rec[1].early.done())
+    mic.feed(silence(0.05))
+    assert heard.get(timeout=1).text == "Scroll down."  # at 300 ms, not 400
+    hearing.close()

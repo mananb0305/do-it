@@ -31,7 +31,7 @@ from ...audio.sources import resample
 from ...audio.stt import pcm_to_wav
 from ...config import Config, load_config
 from ...audio.vad import EnergyVAD, rms_dbfs
-from . import AUDIO_RATE, Ear, Failed, Heard, Said
+from . import AUDIO_RATE, Ear, Failed, Heard, Said, listening
 
 log = logging.getLogger(__name__)
 
@@ -48,6 +48,9 @@ RELEASE_SILENCE = bytes(AUDIO_RATE * 2)
 # scripts/voice_latency.py --pauses measures SHORT against real speech: the longest silence inside a phrase.
 SHORT_SILENCE_MS = 400
 LONG_SILENCE_MS = 900
+# A transcript so far that is a whole command ("scroll down", "stop": listening.ending) closes at this fraction of
+# SHORT: 300 ms of 400. Only a streamed utterance, or one whose early clip is back, has words that soon.
+QUICK_AT = 3 / 4
 MIN_VOICED_S = 0.2  # less speech than this in an utterance is a click or a cough, not words
 # While a `when heard` order runs, a pause this long ends a piece of speech, so each word is asked for as soon as it
 # is said. Unchecked with a real voice: the pause inside "left" or "right" may be longer, which splits the word.
@@ -338,6 +341,12 @@ def make_transcriber(local_model: str, on_notice: Callable[[str], None] = lambda
     return LocalSTT(local_model, on_notice=on_notice, language=whisper).transcribe
 
 
+def engine_name(transcribe: Callable[[bytes], str]) -> str:
+    """Whose habits to drop junk words by (listening.junk): "deepgram", "sarvam", else "whisper"."""
+    owner = getattr(transcribe, "__self__", None)
+    return {DeepgramSTT: "deepgram", SarvamSTT: "sarvam"}.get(type(owner), "whisper")
+
+
 def _is_silent(pcm: bytes) -> bool:
     step = CHUNK_BYTES
     return all(rms_dbfs(pcm[i : i + step]) < SPEECH_DB for i in range(0, len(pcm), step))
@@ -438,9 +447,10 @@ class PushToTalk(MicVoice):
         if len(pcm) / 2 / AUDIO_RATE < MIN_CLIP_S or _is_silent(pcm):
             return Said("")
         try:
-            return Said(self.transcribe(pcm))
+            text = self.transcribe(pcm)
         except Exception as e:
             return Failed(str(e))
+        return Said("" if listening.junk(text, engine_name(self.transcribe)) else text)
 
 
 class LiveMic(MicVoice):
@@ -554,6 +564,7 @@ class _Hearer:
         self.early: concurrent.futures.Future | None = None  # the clip's text, asked for in the pause before its end
         self.held: tuple[str, int] = ("", 0)  # the worker's held clause and its epoch, for the island
         self.words = ""  # what the stream has made of the utterance being spoken, for the island
+        self.source = hearing.engine  # the engine whose words the worker has now, for listening.junk
         self.worker: threading.Thread | None = None
 
     @property
@@ -563,9 +574,22 @@ class _Hearer:
         early = int(self.hearing.short_ms * FINALIZE_AT)
         return min(early, HEARD_FINALIZE_MS) if ear is not None and ear.listening else early
 
+    def close_ms(self) -> int:
+        """The silence that ends the utterance being spoken: shorter once its words so far are a whole command."""
+        short = self.hearing.short_ms
+        if self.utterance is not None:
+            words = self.words
+        elif self.early is not None and self.early.done() and self.early.exception() is None:
+            words = self.early.result()
+        else:
+            return short
+        held = self.held[0] if self.held[1] == self.hearing.epoch else ""
+        return int(short * QUICK_AT) if listening.ending(f"{held} {words}") == "now" else short
+
     def feed(self, chunk: bytes) -> None:
         if self.closed:
             return
+        self.vad.hangover_ms = self.close_ms()
         for event in self.vad.feed(chunk):
             if self.vad.silent_ms == 0:
                 self.last_voiced = self.hearing.clock()
@@ -671,16 +695,22 @@ class _Hearer:
                 text = self.text(pcm, utterance, take, epoch, early).strip()
             except Exception as exc:
                 self.report(Failed(str(exc) or "could not transcribe that", fatal=False), epoch)
+                self.quiet(held)
                 continue
             if epoch != hearing.epoch:
                 held = ""
+                self.quiet(held)
                 continue
-            if not any(c.isalnum() for c in text):
+            if not any(c.isalnum() for c in text) or listening.junk(text, self.source):
+                if text:
+                    log.info("dropped what %s made of a sound that was not words: %r", self.source, text)
                 self.show()  # a cough's words go from the island; a held clause stays
+                self.quiet(held)
                 continue
             if held and held_epoch == epoch:
                 text = f"{held} {text}"
-            if text.rstrip()[-1] in SENTENCE_END:
+            end = listening.ending(text)
+            if end == "now" or end != "wait" and text.rstrip()[-1] in SENTENCE_END:
                 self.held = ("", 0)
                 self.say(text, at, epoch)
                 held = ""
@@ -692,9 +722,11 @@ class _Hearer:
     def text(self, pcm: bytes, utterance, take: _Take, epoch: int,
              early: concurrent.futures.Future | None = None) -> str:
         enough = _voiced_s(pcm) >= MIN_VOICED_S
+        self.source = self.hearing.engine
         if utterance is not None:
             try:
                 said = utterance.finish()
+                self.source = "deepgram"
                 return said if enough else ""
             except Exception:
                 if take.n:  # the clip holds the words the order took: sending it would have them pressed twice
@@ -711,8 +743,17 @@ class _Hearer:
 
     def say(self, text: str, at: float, epoch: int) -> None:
         if text and not self.closed and epoch == self.hearing.epoch:
-            self.hearing.partial.now(text)  # the island shows the words until the request they make replaces them
-            self.deliver(Said(text, at))
+            if not (kept := self.hearing.gate(text)):
+                self.hearing.partial.now("")
+                return self.hearing.on_quiet()
+            self.hearing.partial.now(kept)  # the island shows the words until the request they make replaces them
+            self.deliver(Said(kept, at))
+
+    def quiet(self, held: str) -> None:
+        """Speech that began has come to nothing: no words, junk, or words from before a stop. Unless a clause is held
+        for more, nothing will come of it."""
+        if not held and not self.closed:
+            self.hearing.on_quiet()
 
     def report(self, heard: Heard, epoch: int) -> None:
         if not self.closed and epoch == self.hearing.epoch:
@@ -732,7 +773,11 @@ class Hearing(MicVoice):
     pause; if it fails the clip is transcribed by `transcribe` instead. Without one, the clip is sent to `transcribe`
     early in the pause (EARLY_CLIP_AT) and that answer is used if the pause ends the utterance. While `muted()` the
     mic hears silence, so Do It's own sound is never taken for a request. `on_speech` is called, on the mic's
-    thread, when speech begins that was not muted. See Voice.continuous for how it reports."""
+    thread, when speech begins that was not muted. See Voice.continuous for how it reports.
+
+    An engine's words for a cough or silence (listening.junk) are dropped. `gate` has the last word on what is
+    delivered: the text to deliver, or None to ignore it (listening.heed). `on_quiet` is called, from the worker,
+    when speech that began comes to nothing: dropped, ignored, or from before a stop."""
 
     continuous = True
 
@@ -740,9 +785,12 @@ class Hearing(MicVoice):
                  muted: Callable[[], bool] = lambda: False, short_ms: int = SHORT_SILENCE_MS,
                  long_ms: int = LONG_SILENCE_MS, clock: Callable[[], float] = time.monotonic,
                  on_speech: Callable[[], None] = lambda: None, ear: Ear | None = None,
-                 on_partial: Callable[[str], None] = lambda text: None):
+                 on_partial: Callable[[str], None] = lambda text: None,
+                 gate: Callable[[str], str | None] = lambda text: text, on_quiet: Callable[[], None] = lambda: None):
         super().__init__(mic_factory)
         self.transcribe, self.stream, self.muted, self.ear = transcribe, stream, muted, ear
+        self.gate, self.on_quiet = gate, on_quiet
+        self.engine = engine_name(transcribe)
         self.short_ms, self.long_ms, self.clock, self.on_speech = short_ms, long_ms, clock, on_speech
         self.partial = _Partial(on_partial)
         self.early = getattr(getattr(transcribe, "__self__", None), "early", True)  # see LocalSTT.early
@@ -1024,7 +1072,9 @@ class DeepgramLive:
 def make_hearing(local_model: str, on_notice: Callable[[str], None] = lambda text: None,
                  cfg: Config | None = None, language: str = "en", mic_factory: MicFactory = Mic,
                  muted: Callable[[], bool] = lambda: False, on_speech: Callable[[], None] = lambda: None,
-                 ear: Ear | None = None, on_partial: Callable[[str], None] = lambda text: None) -> Hearing:
+                 ear: Ear | None = None, on_partial: Callable[[str], None] = lambda text: None,
+                 gate: Callable[[str], str | None] = lambda text: text,
+                 on_quiet: Callable[[], None] = lambda: None) -> Hearing:
     """Hands-free listening on the best engine there is: Deepgram's streaming API when its key is set and it
     takes the language, so the words are ready when the user stops. Else each utterance goes to the engine
     make_transcriber picks. That engine is also the fallback when a stream fails."""
@@ -1033,4 +1083,4 @@ def make_hearing(local_model: str, on_notice: Callable[[str], None] = lambda tex
     key = cfg.api_key("deepgram") if deepgram else None
     stream = DeepgramLive(key, deepgram) if key else None
     return Hearing(make_transcriber(local_model, on_notice, cfg, language), mic_factory, stream, muted,
-                   on_speech=on_speech, ear=ear, on_partial=on_partial)
+                   on_speech=on_speech, ear=ear, on_partial=on_partial, gate=gate, on_quiet=on_quiet)

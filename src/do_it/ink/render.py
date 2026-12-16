@@ -13,13 +13,26 @@ from gi.repository import Pango, PangoCairo  # noqa: E402
 
 from . import TONES, Arrow, Banner, Bubble, Glide, Highlight, Ring, Scene, Tag, Views  # noqa: E402
 from . import tag as name_tag  # noqa: E402
-from ..island.motion import GAP as ISLAND_GAP, PILL_H  # noqa: E402
+from ..island import Shape  # noqa: E402
+from ..island.motion import Rect as IslandRect, Screen as IslandScreen, capsule_for  # noqa: E402
 
 CARD = (0.09, 0.09, 0.11, 0.94)
 BORDER = (1.0, 1.0, 1.0, 0.3)  # thin and light, so the card shows on a dark window
 HALO = (0.0, 0.0, 0.0, 0.3)
 BAR_BAND = 30  # a usual top bar's reserved band: the banner is placed without asking the compositor for the real one
-BAR_CLEARANCE = BAR_BAND + ISLAND_GAP + PILL_H + 12  # clear of the island's pill, which sits ISLAND_GAP below the band
+USUAL_DOCK_H = 58  # a usual dock at the bottom that reserves no room (this desk's), for the same reason
+BAR_CLEARANCE = BAR_BAND + 12  # just below the bar: the island lives at the bottom now
+
+
+def _island_clearance() -> float:
+    """How far up from the screen's bottom edge the island's pill reaches over a usual dock, and a little more: the
+    banner stays above it. Derived from the island's own geometry, on a screen of any height."""
+    h = 1080.0
+    pill = capsule_for(Shape.PILL, IslandScreen("", IslandRect(0, 0, 1920, h), BAR_BAND, 0, h - USUAL_DOCK_H)).rect
+    return h - pill.y + 12
+
+
+ISLAND_CLEARANCE = _island_clearance()
 EDGE = 24
 GAP = 16
 BUTTON_W, BUTTON_H, BUTTON_GAP = 72, 32, 8
@@ -157,17 +170,19 @@ def _mark(cr, mark, color: str, rise: float, area) -> None:
 
 
 def _banner_at(b: Banner, w: float, h: float) -> tuple[float, float]:
+    """Below the top bar, beside the active window or over its top, and never down where the island's pill is."""
     sx, sy, sw, sh = b.screen
     centred = _clamp(sx + sw / 2 - w / 2, sx + EDGE, sx + sw - w - EDGE)
     if b.window is None:
         return centred, sy + BAR_CLEARANCE
+    lowest = sy + sh - ISLAND_CLEARANCE - h
     wx, wy, ww, _ = b.window
-    top = _clamp(wy, sy + BAR_CLEARANCE, sy + sh - h - EDGE)
+    top = _clamp(wy, sy + BAR_CLEARANCE, lowest)
     if wx + ww + GAP + w <= sx + sw - EDGE:
         return wx + ww + GAP, top
     if wx - GAP - w >= sx + EDGE:
         return wx - GAP - w, top
-    return _clamp(wx + ww / 2 - w / 2, sx + EDGE, sx + sw - w - EDGE), max(wy + GAP, sy + BAR_CLEARANCE)
+    return _clamp(wx + ww / 2 - w / 2, sx + EDGE, sx + sw - w - EDGE), _clamp(wy + GAP, sy + BAR_CLEARANCE, lowest)
 
 
 Rect = tuple[float, float, float, float]

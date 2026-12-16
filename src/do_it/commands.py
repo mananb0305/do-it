@@ -10,6 +10,12 @@ One command per line; a line is executed as soon as its newline arrives.
     task add "..." | task activate ID | task done ID | note "..."
     open "app"          focus "app or window title"
                         (start an installed app, or raise a window: one step, no typing)
+    home | back | recents | transfer "path"
+                        (with on="phone" only: the phone's keys, and a laptop file into its gallery; open "app"
+                        opens a phone app there, and focus is refused)
+    open "https://..."  (open a web page in a new tab of the browser in use)
+    click @"Name"       click @"Name"#2
+                        (the control of that name in the window in front, found right before the click)
     point X Y ["label"]   circle X Y R   arrow X1 Y1 X2 Y2   highlight X Y W H
     text "big text"       color NAME|#rrggbb                 clear
                           (draw on the overlay, never act)
@@ -44,10 +50,16 @@ POINTER = {"move", "click", "double", "drag", "scroll", "inspect"}
 SHOW_VERBS = {"point_at", "text", "color"} | INK_VERBS
 COORD_VERBS = POINTER | {"point_at", "circle", "arrow", "highlight"}
 STRING_VERBS = {"type", "say", "done", "note", "text"}
+PHONE_VERBS = {"home", "back", "recents", "transfer"}  # parsed only with on="phone" (do_it.phone.phone.OPS, with open)
+LAPTOP_ONLY = {"focus"}  # the phone has no windows to raise
+MAX_PATH_CHARS = 4096
 MAX_WAIT_MS = 10_000
 MAX_TYPE_CHARS = 2_000
 MAX_LABEL_CHARS = 120
 MAX_APP_CHARS = 80
+MAX_URL_CHARS = 2_000
+# What reads as a link rather than an app's name: a scheme with //, or a scheme that runs or reads something.
+URL_LIKE = re.compile(r"[a-z][a-z0-9+.-]*://|(?:javascript|data|file|mailto|vbscript|about|blob|chrome|view-source):", re.I)
 MAX_TEXT_CHARS = 300
 COLORS = {
     "blue": "#4285ff", "red": "#ea4335", "green": "#34a853", "yellow": "#fbbc04", "orange": "#fa7b17",
@@ -198,8 +210,36 @@ def _ink_line(verb: str, rest: str, raw: str, index: int, in_bounds) -> Parsed |
     return Command("highlight", {"x": v[0], "y": v[1], "w": v[2], "h": v[3]}, raw, index)
 
 
-def parse_line(line: str, *, width: int | None = None, height: int | None = None, index: int = 0) -> Parsed | None:
-    """Parse one line. Returns None for blank lines and prose."""
+def _url(text: str, raw: str, index: int, bad) -> Parsed:
+    """`open "https://..."`: a web page for the browser in use. Only http and https: a file, a script or another
+    app's scheme is never opened."""
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(text)
+    if parts.scheme.lower() not in ("http", "https"):
+        return bad(f"open takes an app's name or an http(s):// address; {parts.scheme or text.split(':')[0]}: is refused")
+    if len(text) > MAX_URL_CHARS or not text.isprintable() or " " in text or not parts.hostname:
+        return bad(f"open needs one http(s):// address of up to {MAX_URL_CHARS} characters, with a host and no spaces")
+    return Command("open", {"url": text}, raw, index)
+
+
+NAMED = re.compile(r"""@\s*(["'])((?:\\.|(?!\1).)*)\1(?:\s*#(\d{1,2}))?""")
+
+
+def _named_click(rest: str, raw: str, index: int, bad) -> Parsed:
+    """`click @"Name"` or `click @"Name"#2`: a control of the window in front by its accessible name, placed on the
+    screen right before the batch runs (server/session.py place)."""
+    m = NAMED.fullmatch(rest.strip())
+    name = _label(f'"{m.group(2)}"') if m else None
+    if not name:
+        return bad(f'click @"Name" takes one control\'s name of up to {MAX_LABEL_CHARS} chars, then #N for the Nth of that name')
+    return Command("click", {"control": name, "nth": int(m.group(3)) if m.group(3) else None, "button": "left", "count": 1},
+                   raw, index)
+
+
+def parse_line(line: str, *, width: int | None = None, height: int | None = None, index: int = 0,
+               on: str = "") -> Parsed | None:
+    """Parse one line. Returns None for blank lines and prose. `on="phone"`: a line for the phone, with its verbs."""
     s = _clean(line)
     if not s or s.startswith("#") or s.startswith("//"):
         return None
@@ -210,7 +250,7 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
     rest = m.group(2).strip()
     verb_raw = verb
     verb = VERB_ALIASES.get(verb, verb)
-    if verb not in VERBS:
+    if verb not in VERBS and not (on == "phone" and verb in PHONE_VERBS):
         return None
     # A capitalised prose sentence like "Move the mouse to..." has no numbers;
     # treat verb lines that clearly aren't commands as prose, not errors.
@@ -223,6 +263,23 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
         if width is None or height is None:
             return x >= 0 and y >= 0
         return 0 <= x < width and 0 <= y < height
+
+    if on == "phone" and verb in LAPTOP_ONLY:
+        return bad(f'{verb} works only on the laptop: on the phone, open "App" brings an app to the front')
+    if on == "phone" and verb == "click" and rest.startswith("@"):
+        return bad('click @"Name" works only on the laptop: on the phone, click X Y "what it is"')
+    if on == "phone" and verb == "open" and URL_LIKE.match(_unquote(rest).strip()):
+        return bad('open "https://..." works only on the laptop: on the phone, open the browser app and type the address')
+    if verb == "transfer":
+        quoted = re.fullmatch(r"([\"'])(?:\\.|(?!\1).)*\1", rest)
+        path = _unquote(rest) if quoted else ""
+        if not path or len(path) > MAX_PATH_CHARS or not path.isprintable():
+            return bad('transfer needs one quoted path: transfer "/home/me/Videos/reel.mp4"')
+        return Command("transfer", {"path": path}, raw, index)
+    if verb in PHONE_VERBS:
+        if rest:
+            return None if m.group(1)[0].isupper() else bad(f"{verb} takes nothing after it")
+        return Command(verb, {}, raw, index)
 
     if verb == "point":
         if not re.match(_NUM, rest) and m.group(1)[0].isupper():
@@ -255,6 +312,8 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
         if not quoted and m.group(1)[0].isupper():
             return None  # "Open the file manager" is prose, not a command
         name = " ".join(_unquote(rest).split()) if quoted else ""
+        if verb == "open" and URL_LIKE.match(name):
+            return _url(name, raw, index, bad)
         if not name or len(name) > MAX_APP_CHARS or not name.isprintable():
             return bad(f'{verb} needs one quoted name of up to {MAX_APP_CHARS} characters: {verb} "kwrite"')
         return Command(verb, {"app": name}, raw, index)
@@ -275,6 +334,9 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
             return bad(f"type text longer than {MAX_TYPE_CHARS} chars")
         return Command(verb, {"text": text}, raw, index)
 
+    if verb == "click" and rest.startswith("@"):
+        return _named_click(rest, raw, index, bad)
+
     target = ""
     if verb in {"click", "double", "drag"}:
         if (got := split_label(rest)) is None:
@@ -283,6 +345,9 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
     labelled = {"target": target} if target else {}
 
     tokens = [t for t in re.split(r"[\s,]+", rest) if t]
+    if on == "phone" and verb in {"click", "double", "drag"} and not target and tokens and re.match(_NUM, tokens[0]):
+        where = "X1 Y1 X2 Y2" if verb == "drag" else "X Y"
+        return bad(f'on the phone every tap and drag says what it touches, so it can be judged: {verb} {where} "Share"')
 
     if verb in {"move", "double"}:
         xy = _nums(tokens, 2)
@@ -442,7 +507,7 @@ def grid_to_frame(cmd: Command, width: int, height: int) -> Command:
     differently. Scroll amounts (DX DY) stay as they are, since
     the grammar defines them as an amount to scroll, not a place.
     """
-    if cmd.verb not in COORD_VERBS:
+    if cmd.verb not in COORD_VERBS or "control" in cmd.args:
         return cmd
     a = dict(cmd.args)
     for kx, ky in (("x", "y"), ("x1", "y1"), ("x2", "y2")):
@@ -513,6 +578,8 @@ class LineParser:
             if stripped:
                 self.prose.append(stripped)
             return []
+        if isinstance(p, Command) and "control" in p.args:
+            p = Rejected(p.raw, 'click @"Name" works in do_it_act only: click X Y "what it is"', p.index)
         self.count += 1
         return [p]
 

@@ -88,7 +88,7 @@ def test_text_without_an_active_window_is_large_at_the_top_centre():
     s = paint(scene('text "Press Save, then close the tab"\n'), area=(0.0, 0.0, 800.0, 300.0))
     top = int(render.BAR_CLEARANCE)
     assert opaque(s, (300, top, 500, top + 50)) > 1000 and opaque(s, (0, top + 100, 800, 300)) == 0
-    assert opaque(s, (0, 0, 800, top)) == 0, "the bar and the island above it stay clear"
+    assert opaque(s, (0, 0, 800, top)) == 0, "the bar stays clear"
 
 
 def test_text_sits_beside_the_active_window():
@@ -180,15 +180,25 @@ def test_the_question_is_drawn_only_on_the_monitor_that_holds_its_target():
     assert opaque(paint(ink.Scene(), ink.Views(bubble=question()), area=RIGHT), (0, 0, 400, 300)) == 0
 
 
-def test_the_agents_banner_clears_the_islands_pill_below_a_usual_bar():
+def test_the_agents_banner_sits_just_below_the_bar_and_never_down_on_the_islands_pill():
     from do_it.island import Shape
     from do_it.island.motion import Rect, Screen, capsule_for
 
     screen = (0.0, 0.0, 1920.0, 1080.0)
-    pill = capsule_for(Shape.PILL, Screen("eDP-1", Rect(*screen), render.BAR_BAND)).rect
-    below = pill.y + pill.h + 8
-    assert render._banner_at(ink.Banner("Now close the tab", screen, None), 400, 60)[1] >= below
-    assert render._banner_at(ink.Banner("x", screen, (0.0, 0.0, 1920.0, 1080.0)), 400, 60)[1] >= below, "maximized"
+    dock = Screen("eDP-1", Rect(*screen), render.BAR_BAND, 0, 1080.0 - render.USUAL_DOCK_H)
+    pill = capsule_for(Shape.PILL, dock).rect
+    top = render.BAR_BAND
+    assert top < render._banner_at(ink.Banner("Now close the tab", screen, None), 400, 60)[1] <= top + 16, \
+        "back near the bar: the island is at the bottom now"
+    assert render._banner_at(ink.Banner("x", screen, (0.0, 0.0, 1920.0, 1080.0)), 400, 60)[1] >= top, "maximized"
     assert render._banner_at(ink.Banner("x", screen, (100.0, 0.0, 800.0, 600.0)), 400, 60) == (916.0, render.BAR_CLEARANCE)
     assert render._banner_at(ink.Banner("x", screen, (100.0, 300.0, 800.0, 600.0)), 400, 60)[1] == 300, \
         "lower down it still sits level with its window"
+    for window in ((100.0, 1000.0, 800.0, 80.0), (700.0, 990.0, 500.0, 90.0), (0.0, 1050.0, 1920.0, 30.0)):
+        for h in (60, 140):
+            x, y = render._banner_at(ink.Banner("x", screen, window), 400, h)
+            assert y + h + 12 <= pill.y, ("a window at the bottom: the banner stays above the island", window, h)
+    for height in (720.0, 1440.0):
+        tall = (0.0, 0.0, 2560.0, height)
+        island = capsule_for(Shape.PILL, Screen("DP-1", Rect(*tall), 30, 0, height - render.USUAL_DOCK_H)).rect
+        assert render._banner_at(ink.Banner("x", tall, (0.0, height - 40, 900.0, 40.0)), 400, 60)[1] + 60 < island.y

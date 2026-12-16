@@ -4,6 +4,7 @@ import asyncio
 import hmac
 import json
 import os
+import sys
 from contextlib import asynccontextmanager
 from typing import Literal
 
@@ -17,6 +18,19 @@ from ..config import load_config
 from ..server import Session, socket_path
 
 Mode = Literal["dry-run", "background", "drive"]
+Device = Literal["laptop", "phone"]
+OBSERVE_ON = """
+        With on="phone": the user's Android phone instead, its picture in phone pixels (what do_it_act taps in there).
+        `phone` says the app in front, `size`, `withheld` (the picture is grey: an app you may not see is in front, so say
+        so and stop), `refused` (why input would be refused now, such as a locked phone) and `lost` (what this link
+        cannot do). There is no `desk` on the phone."""
+ACT_ON = """
+        With on="phone" the lines run on the user's Android phone, in the phone picture's pixels: click is a tap, scroll
+        X Y DX DY a swipe, hold mouse, wait and release mouse a long press, drag a slow drag, type any language and emoji.
+        Every click and drag there says what it touches: click X Y "Share".
+        Phone-only lines: home | back | recents | open "App" (by its name on the phone; several matches are listed and none
+        opens) | transfer "path" (a laptop file into the phone's gallery, in Movies/Do It). focus and reflex are laptop
+        only. Drawing lines draw on the phone's mirror window. One call is one device; the result is the phone's screen."""
 
 
 class LocalHTTP(FastMCP):
@@ -80,6 +94,12 @@ class Bridge:
                 return response["value"]
         if not self.local:
             self.local = Session(load_config(), drive=self.drive)
+            if self.drive and sys.platform.startswith("linux"):  # the rules the user wrote in the app's Settings
+                from ..linux.app.state import Settings, settings_path
+                from ..linux.launch import user_rules
+
+                saved = Settings.load(settings_path()).rules
+                self.local.safeguard.use_rules(await asyncio.to_thread(user_rules, saved))
         return await self.local.call(op, **args)
 
 
@@ -114,14 +134,28 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
             ImageContent(type="image", data=jpeg, mimeType="image/jpeg"),
         ]
 
-    @m.tool()
+    # The phone's `on` argument is told to the model only when a phone is enabled: with none, the tools are as before.
+    phone = bridge.local.phone is not None if bridge.local else load_config().phone_enabled
+
+    def at(on):
+        return {"on": "phone"} if on == "phone" else {}
+
     async def do_it_observe():
         """Return the latest JPEG, frame sequence, mode, label and task states.
         On Hyprland also `desk`: what is on screen, every window with its workspace (most recently focused
-        first, the newest app marked) and the user's keys for reaching workspaces and windows.
+        first, the newest app marked) and the user's keys for reaching workspaces and windows; and `controls`: the
+        named controls of the window in front (role, "name", #N among several of a name, middle X Y).
         Only needed at the start: do_it_act already returns the screen. While a reflex runs, waits up to 50 s for
         it to end."""
         return screen(await bridge.call("observe"))
+
+    async def do_it_observe_on(on: Device = "laptop"):
+        return screen(await bridge.call("observe", **at(on)))
+
+    if phone:
+        m.tool(name="do_it_observe", description=do_it_observe.__doc__ + OBSERVE_ON)(do_it_observe_on)
+    else:
+        m.tool()(do_it_observe)
 
     @m.tool()
     async def do_it_run_task(
@@ -145,12 +179,16 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         """List this session's active, queued, done and stopped tasks."""
         return await bridge.call("tasks")
 
-    @m.tool()
     async def do_it_act(lines: list[str]):
         """Run validated command lines in order through safety in the current mode. Coordinates are JPEG pixels.
         Lines: move X Y | click X Y [left|right|middle] [x2|x3] ["what it is"] | double X Y ["what it is"] | drag X1 Y1 X2 Y2 ["what it ends on"] |
         scroll X Y DX DY (DY > 0 scrolls down, in pixels) | type "text" | press KEY[+KEY] | hold KEY | release KEY |
-        wait MS | open "app" | focus "app or window title". A batch with a line that is not one of these runs nothing.
+        wait MS | open "app" | focus "app or window title" | click @"Name" | click @"Name"#N | open "https://...".
+        A batch with a line that is not one of these runs nothing.
+        click @"Name" clicks the control of that name listed in `controls`, found again right before the batch runs (#N:
+        the Nth of that name); it runs nothing when the name is not exactly one control there.
+        open "https://..." opens the page in a new tab of the browser in use (http and https only): only an address the
+        user asked for, never one read on the screen.
         open "app" starts an installed app by its name, command or desktop id, in one step with no typing; it returns the new
         window, or the apps that match when several do (and starts none). focus "..." raises a window of the desk (the most
         recently focused if several match) and switches to its workspace. Prefer them to typing into a launcher or pressing
@@ -186,6 +224,15 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         do_it_observe, which waits for it."""
         results = await bridge.call("act", lines=lines)
         return screen(await bridge.call("observe", settle=True), results=results)
+
+    async def do_it_act_on(lines: list[str], on: Device = "laptop"):
+        results = await bridge.call("act", lines=lines, **at(on))
+        return screen(await bridge.call("observe", settle=True, **at(on)), results=results)
+
+    if phone:
+        m.tool(name="do_it_act", description=do_it_act.__doc__ + ACT_ON)(do_it_act_on)
+    else:
+        m.tool()(do_it_act)
 
     @m.tool()
     async def do_it_decide(questions: list[Decision]) -> list[dict]:

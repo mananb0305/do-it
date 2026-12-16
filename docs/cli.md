@@ -112,6 +112,7 @@ Live mode keeps one realtime multimodal model connected: it hears you continuous
 
 - **Tools.** `act` runs command lines, `find` resolves a described target from the accessibility tree first and falls back to a grounding model, `check` asks the decision model whether something is done, `say` answers you, and `task` hands longer multi-step work to the regular planner.
 - **Same safety.** Every action goes through the same safeguard as the rest of Do It, and Esc twice stops it.
+- **Tool results.** Each call is answered once by its id: a call that a resumed session hands back gets its first answer again, so an act never runs twice. A backend with `act_frames` puts the frame an act settled on inside the act's result, masked like the video. Gemini has it off (`ACT_FRAMES` in `live/gemini.py`) until a real session shows the API accepts images in a function response. When the model says it is done but its last act changed nothing on screen and no `check` came after, Do It sends it one note per turn asking it to check first. Nothing is blocked.
 - **Providers.** `live_provider` in the config: `gemini-live:<model>` (the default). `fake:fixture` runs offline for tests.
 
 ## Act grammar

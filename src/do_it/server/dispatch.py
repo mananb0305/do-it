@@ -1,6 +1,7 @@
 """Per-run bridge from the streaming planner to an acknowledging client."""
 
 import asyncio
+import logging
 import sys
 import time
 import uuid
@@ -16,7 +17,7 @@ from ..commands import MUTATING, POINTER, SHOW_VERBS, Command, Rejected, parse_l
 from ..config import DEFAULT_PROTECTED_APPS
 from ..reflex import parse, see
 from ..control import Grant, Lease, Refused, Release
-from ..safety.consequence import Consequence, Where, WindowUnreadable, describe
+from ..safety.consequence import Consequence, Control, Where, WindowUnreadable, describe
 from ..safety.safeguard import TEST_MODE, Gate, StaleLook
 from . import effect
 from .aim import Aim
@@ -65,6 +66,27 @@ class WireGate(Gate):
         self.sink = sink
         super().__init__(session.safeguard, actor, live=session.mode != "dry-run", held=session.held)
 
+    @property
+    def ring(self):
+        """The frames this gate judges on: the session's, or the phone's (Phone.rig)."""
+        return self.s.ring
+
+    def where(self, point):
+        """The window under `point`, or with the keyboard when None: on the phone, the app in front there."""
+        return self.s.where(point)
+
+    async def pointer(self):
+        """Where the real pointer is drawn into a frame (screen logical pixels), or None."""
+        return await asyncio.to_thread(self.s.pointer_box)
+
+    def drawn(self):
+        """Do It's own cursor, tag and island, which are not the target changing."""
+        return self.s.drawn()
+
+    async def card_anchor(self, anchor, at, frame):
+        """What the card's ring goes round: on the laptop, the target's own anchor."""
+        return anchor
+
     def tabbed(self):
         return frozenset(self.s.tabbed)
 
@@ -80,7 +102,18 @@ class WireGate(Gate):
         """On this desktop the windows decide what needs a second look: the one under the target, or with the keyboard."""
         if not self.s.local:
             return Where()
-        return self.s.where(self.point_of(cmd, frame))
+        return self.where(self.point_of(cmd, frame))
+
+    def read_control(self, cmd, frame):
+        """What accessibility says the act lands on, on Hyprland: the button at a click, or for a key or typed text
+        whether the keyboard is in a password field, found by focus or else at the last click."""
+        s = self.s
+        if not s.local or s.atspi is None:
+            return Control()
+        if cmd.verb in ("click", "double"):
+            at = self.point_of(cmd, frame)
+            return Control(name=s.atspi.button_name(*at)) if at else Control()
+        return Control(password=s.atspi.password_field(self.sink.hands.port.at if self.sink else None))
 
     def held_keys(self):
         """What the port really holds: a key held in one call is still down in the next."""
@@ -138,14 +171,15 @@ class WireGate(Gate):
         test = self.test_only(verdict)
         if not (s.ink and s.ink.answers):
             return TEST_MODE if test else NO_OVERLAY
-        frame = verdict.frame or s.ring.newest()
+        frame = verdict.frame or self.ring.newest()
         at = self.point_of(cmd, frame)
         try:
-            where = verdict.where or await asyncio.to_thread(s.where, at)
+            where = verdict.where or await asyncio.to_thread(self.where, at)
         except WindowUnreadable:
             where = Where()  # it only names the card
         text = verdict.question or f"Do this?\n{describe(cmd)}{where.named()}"
         anchor = anchor_of(at, frame, s.ink.window())
+        card = await self.card_anchor(anchor, at, frame)
         lease = self.sink.hands.lease
         granted = lease is None
         if granted:
@@ -153,16 +187,16 @@ class WireGate(Gate):
             if isinstance(lease, Refused):
                 return lease.reason
         try:
-            pointers = [await asyncio.to_thread(s.pointer_box), *s.drawn()]
+            pointers = [await self.pointer(), *self.drawn()]
         except BaseException:
             if granted:
                 s.authority.post(Release(lease.epoch))
             raise
-        outcome = await s.asker.ask(s.ink, lease, text, anchor, accept=not test, review=None if test else review)
+        outcome = await s.asker.ask(s.ink, lease, text, card, accept=not test, review=None if test else review)
         if not isinstance(outcome, Lease):
             return outcome
         try:
-            pointers.append(await asyncio.to_thread(s.pointer_box))
+            pointers.append(await self.pointer())
             why = await self.looks_the_same(at, where, frame, anchor, [p for p in pointers if p])
         except BaseException:
             s.authority.post(Release(outcome.epoch))
@@ -179,7 +213,7 @@ class WireGate(Gate):
         at = self.point_of(cmd, frame) if s.local else None
         if at is None:
             return None
-        pointers = [p for p in [await asyncio.to_thread(s.pointer_box), *s.drawn()] if p]
+        pointers = [p for p in [await self.pointer(), *self.drawn()] if p]
         after = await self.fresh_frame(s.clock.now())
         if after is None:
             raise StaleLook("could not look at the screen again to check the target had not moved")
@@ -191,7 +225,7 @@ class WireGate(Gate):
         since = s.clock.now()
         if at is None:
             try:
-                here = await asyncio.to_thread(s.where, None)
+                here = await asyncio.to_thread(self.where, None)
             except WindowUnreadable as exc:
                 return str(exc)
             return "" if not was.address or (here.address, here.title) == (was.address, was.title) else \
@@ -252,6 +286,8 @@ def is_reflex(line: str) -> bool:
 
 
 class WireSink:
+    on = ""  # "phone" in the phone's sink (Phone.rig): its lines are parsed with the phone's verbs
+
     def __init__(self, session, scripted=False, lease=None, actor="claude"):
         self.actor = actor
         self.live = session.input is not None and session.mode == "drive" and not scripted
@@ -287,6 +323,9 @@ class WireSink:
             return ExecResult(cmd, error=f"{cmd.verb} needs the Do It app on this desktop")
         lease = self.hands.lease
         alive = (lambda: lease.alive) if lease is not None else (lambda: True)
+        if "url" in cmd.args:
+            out = await s.apps.open_url(cmd.args["url"], live=self.live)
+            return ExecResult(cmd, posted_t=s.clock.now(), error=out.error, note=out.note)
         method = s.apps.open if cmd.verb == "open" else s.apps.focus
         out = await method(cmd.args["app"], live=self.live, alive=alive)
         return ExecResult(cmd, posted_t=s.clock.now(), error=out.error, note=out.note)
@@ -414,11 +453,63 @@ class WireSink:
         return ExecResult(cmd, posted_t=s.clock.now())
 
 
+log = logging.getLogger(__name__)
+HOLD_S = 1.5  # the longest an act line waits for words the user began to say
+
+
+class SpeechHold:
+    """While the user's words are being made out, act lines wait, so "no, wait..." cuts a batch before its next line
+    rather than after it. Hands-free listening begins a hold when speech begins while a batch acts, and ends it when
+    the words come to nothing or have been told to the session (steered). A hold ends by itself HOLD_S after it began
+    and does not grow while it lasts, and no line waits longer than HOLD_S, so a noisy room slows a batch but cannot
+    freeze it. A standing order's own clicks and keys never come here: they are not batch lines. On the session's
+    loop only."""
+
+    def __init__(self, max_s: float = HOLD_S, clock=time.monotonic):
+        self.max_s, self.clock = max_s, clock
+        self.until = 0.0  # held until then, unless ended first
+        self.waiting: list[asyncio.Future] = []
+
+    @property
+    def on(self) -> bool:
+        return self.clock() < self.until
+
+    def begin(self) -> None:
+        if not self.on:
+            self.until = self.clock() + self.max_s
+
+    def end(self) -> None:
+        self.until = 0.0
+        for waiter in self.waiting:
+            if not waiter.done():
+                waiter.set_result(None)
+        self.waiting.clear()
+
+    async def wait(self) -> float:
+        """Until the hold ends, at most max_s; how long that was."""
+        begun = self.clock()
+        left = min(self.until - begun, self.max_s)
+        if left <= 0:
+            return 0.0
+        waiter = asyncio.get_running_loop().create_future()
+        self.waiting.append(waiter)
+        try:
+            await asyncio.wait_for(waiter, left)
+        except asyncio.TimeoutError:
+            pass
+        finally:
+            if waiter in self.waiting:
+                self.waiting.remove(waiter)
+        return self.clock() - begun
+
+
 class SessionBrain(Brain):
     batch_lines: list[str] = []
 
     async def _dispatch(self, cmd, timing, frame, assessment=None):
         s = self.executor.s
+        if waited := await s.speech_hold.wait():
+            log.info("%s waited %.0f ms for the words the user began to say", cmd.verb, waited * 1000)
         if (lease := self.executor.hands.lease) is not None and s.authority.state.cut_epoch == lease.epoch:
             self.interrupt("the user said something")  # the words came while this line was being judged
         if self.interrupted.is_set() or self.halted:
@@ -438,7 +529,7 @@ class SessionBrain(Brain):
             self._done_summary = None
             self.interrupt("command rejected")
             if error == "stale_target":
-                if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
+                if not await self.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.halt("no fresh frame")
             else:
                 self.halt("command failed or denied")
@@ -511,7 +602,9 @@ class SessionBrain(Brain):
         commands = []
         for i, line in enumerate(lines, 1):
             if not is_reflex(line):
-                commands.append(parse_line(line, width=frame.width, height=frame.height))
+                commands.append(parse_line(line, width=frame.width, height=frame.height, on=self.executor.on))
+            elif self.executor.on:
+                commands.append(Rejected(line, "a standing order works only on the laptop"))
             elif i < len(lines):
                 commands.append(Rejected(line, "a reflex must be the last line"))
             else:
@@ -519,6 +612,7 @@ class SessionBrain(Brain):
                     commands.append(await asyncio.to_thread(self.standing_order, line))
                 except ValueError as exc:
                     commands.append(Rejected(line, str(exc)))
+        commands = await self.executor.s.place(commands, frame)  # click @"Name": found now, then a click like any
         bad = [
             f"{line!r}: {c.reason if isinstance(c, Rejected) else 'not a command'}"
             for c, line in zip(commands, lines)

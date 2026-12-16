@@ -31,6 +31,9 @@ HOVER_S = 0.015  # let the target see hover before the press
 Guard = Callable[[OSEvent, "tuple[float, float] | None", "list[str]"], "str | None"]
 
 
+# Command -> OS events (act/events.py plan_events is the laptop's; a phone port plans touches with its own).
+Planner = Callable[[Command, "Mapping | None", HeldState, int], "list[OSEvent]"]
+
 # An extra rule for one lease's events, judged on the desk the guard read for the same event (None: no guard).
 Scope = Callable[[OSEvent, "tuple[float, float] | None", "list[str]", object], "str | None"]
 
@@ -91,8 +94,9 @@ def revoked(lease: Lease) -> str:
 
 class InputPort:
     def __init__(self, backend: Backend, guard: Guard | None = None, clock: SessionClock | None = None,
-                 live: bool = True):
+                 live: bool = True, planner: Planner = plan_events):
         self.lock = threading.Lock()
+        self.planner = planner
         self.clock = clock or SessionClock()
         self.held = HeldState()
         self.at: tuple[float, float] | None = None
@@ -119,15 +123,18 @@ class InputPort:
         self.backend, self.guard, self.live = backend, guard, live
         backend.gate = self.check
 
-    def check(self) -> None:
+    def check(self) -> Lease | Writer:
+        """A backend's gate before each write: raises Revoked once the lease being written under has ended. Returns
+        it, so a backend that sends later (the phone's adb hands) can check it again then."""
         w = self._writing
         if w is Writer.RELEASE:
-            return
+            return w
         if w is None:
             raise RuntimeError("an input write outside InputPort")
         if not w.alive:
             raise Revoked(revoked(w))
         self.last_post_mono = time.monotonic()
+        return w
 
     def emit(self, allowed: Allowed, e: OSEvent, scope: Scope | None = None) -> float:
         """Post one event if the lease behind `allowed` is alive and the event is inside what was cleared."""
@@ -294,7 +301,7 @@ class InputPort:
             return None
         res = ExecResult(cmd)
         try:
-            events = plan_events(cmd, Mapping.for_frame(frame), deepcopy(self.held), self.backend.mod_hold_ms)
+            events = self.planner(cmd, Mapping.for_frame(frame), deepcopy(self.held), self.backend.mod_hold_ms)
         except Exception:
             return None
         if any(self.refusal(allowed, e) for e in events):
@@ -332,7 +339,7 @@ class InputPort:
         if cmd.verb in INPUT_VERBS:
             try:
                 mapping = Mapping.for_frame(frame) if frame is not None else None
-                res.events = plan_events(cmd, mapping, deepcopy(self.held), self.backend.mod_hold_ms)
+                res.events = self.planner(cmd, mapping, deepcopy(self.held), self.backend.mod_hold_ms)
             except Exception as exc:
                 res.error = str(exc)
                 return res

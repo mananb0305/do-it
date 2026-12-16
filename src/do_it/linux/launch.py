@@ -1,4 +1,5 @@
-"""`open "app"` and `focus "app or title"`: start an installed app, or raise a window, in one step.
+"""`open "app"` and `focus "app or title"`: start an installed app, or raise a window, in one step. `open "https://..."`
+opens a web page in a new tab of the browser in use.
 
 An app is found among the installed desktop entries by its Name, GenericName, the command in its Exec line and its
 desktop file id, ignoring case, with a close-spelling fallback ("chrome" finds Chromium when no Chrome is installed). It
@@ -20,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+from ..safety.user_rules import Known, UserRules, compile_rules, refusal as broken
 from .app.state import APP_NAME
 from .profile import APP_DIRS
 
@@ -170,6 +172,48 @@ def exec_line(e: Entry) -> str | None:
     return shlex.join(words)
 
 
+# Browsers by the window class they show, and how each is told to open a page in a new tab of the running one.
+FIREFOX_LIKE = ("firefox", "librewolf", "floorp", "waterfox", "zen")
+CHROMIUM_LIKE = ("chromium", "chrome", "brave", "vivaldi", "microsoft-edge", "opera", "thorium")
+STARTED_S = 1.0  # a browser handing a page to its running instance exits within this; one still running is fine
+
+
+def browser_kind(c: dict) -> str:
+    """ "firefox", "chromium" or "" for a window that is not a browser's."""
+    names = " ".join({c.get("class", "").lower(), c.get("initialClass", "").lower()})
+    return next((kind for kind, words in (("firefox", FIREFOX_LIKE), ("chromium", CHROMIUM_LIKE))
+                 if any(w in names for w in words)), "")
+
+
+def browser_window(clients: list[dict]) -> dict | None:
+    """The browser window in front, else the one focused most recently."""
+    found = [c for c in clients if c.get("mapped", True) and browser_kind(c) and not c.get("class", "").startswith("do-it-")]
+    return min(found, key=lambda c: c.get("focusHistoryID", 0), default=None)
+
+
+def page_argv(e: Entry, kind: str, url: str) -> list[str] | None:
+    """The browser's own command line from its entry, opening `url` in a new tab: the Exec line without its field
+    codes, then the address."""
+    line = exec_line(e)
+    if line is None:
+        return None
+    return [*shlex.split(line), *(["--new-tab"] if kind == "firefox" else []), url]
+
+
+def _start(argv: list[str]) -> tuple[int, str]:
+    """Start a program detached and give it a moment: 0 when it handed off and exited, or is still running (it is
+    then left to run, never stopped)."""
+    try:  # no pipes: a browser that stays up would block on a full one
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                start_new_session=True)
+    except OSError as exc:
+        return 127, f"{argv[0]}: {exc.strerror or exc}"
+    try:
+        return proc.wait(STARTED_S), ""
+    except subprocess.TimeoutExpired:
+        return 0, ""
+
+
 def _run(argv: list[str]) -> tuple[int, str]:
     try:
         done = subprocess.run(argv, capture_output=True, text=True, timeout=10, start_new_session=True,
@@ -202,13 +246,15 @@ class Apps:
 
     def __init__(self, protected=(), dirs=APP_DIRS, clients: Callable[[], list[dict]] | None = None,
                  monitors: Callable[[], list[dict]] | None = None, active: Callable[[], dict] | None = None,
-                 spawn=_run, dispatch=_run, wait_s: float = 8.0, poll_s: float = 0.1):
+                 spawn=_run, dispatch=_run, wait_s: float = 8.0, poll_s: float = 0.1,
+                 rules: Callable[[], UserRules] = UserRules, start=_start):
         self.protected = {p.lower() for p in protected}
+        self.rules = rules  # () -> the user's own rules now: what they cover is never opened or raised
         self.dirs = dirs
         self.clients = clients or (lambda: _hypr("j/clients"))
         self.monitors = monitors or (lambda: _hypr("j/monitors"))
         self.active = active or (lambda: _hypr("j/activewindow"))
-        self.spawn, self.dispatch = spawn, dispatch
+        self.spawn, self.dispatch, self.start = spawn, dispatch, start
         self.wait_s, self.poll_s = wait_s, poll_s
 
     # ---- open
@@ -225,6 +271,8 @@ class Apps:
         (e,) = hits
         if e.classes & self.protected:
             return Outcome(f"{e.label()} is a protected app: {APP_NAME} does not open it")
+        if r := next((r for n in (e.name, *e.classes) if (r := self.rules().named(n))), None):
+            return Outcome(broken(r, f"{e.label()} is an app it covers"))
         if is_terminal(e):
             return Outcome(f"{e.label()} is a terminal: {APP_NAME} does not open one, because whatever is typed next would run in it")
         matched = f"{e.label()}" + (f', the closest to "{said}"' if how == "close" else "")
@@ -282,6 +330,39 @@ class Apps:
                 return None
             await asyncio.sleep(self.poll_s)
 
+    # ---- a web page
+
+    async def open_url(self, url: str, live: bool = True) -> Outcome:
+        """`url` (http or https, checked by the grammar) in a new tab of the browser window in front, else of the one
+        used last, through that browser's own command line; its window is then raised. Nothing is typed."""
+        try:
+            clients = await asyncio.to_thread(self.clients)
+        except Exception as exc:
+            return Outcome(f"opening a page needs Hyprland, which cannot be read here ({exc})")
+        win = browser_window(clients)
+        if win is None:
+            return Outcome('no browser window is open: open one first (open "firefox" or open "chromium")')
+        cls = win.get("class", "")
+        if cls.lower() in self.protected or win.get("initialClass", "").lower() in self.protected:
+            return Outcome(f"{cls} is a protected app: {APP_NAME} does not open pages in it")
+        rules = self.rules()
+        if r := rules.windows((cls, win.get("initialClass", "")), url) or rules.url(url):
+            return Outcome(broken(r, f'The page "{url[:60]}" in {cls} is one it covers'))
+        entries = await asyncio.to_thread(read_entries, self.dirs)
+        mine = [e for e in entries if cls.lower() in e.classes] or find(entries, cls)[0]
+        argv = page_argv(mine[0], browser_kind(win), url) if len(mine) == 1 else None
+        if argv is None:
+            return Outcome(f"cannot tell how to start {cls} to open a page in it: nothing was opened")
+        where = describe(win, set())
+        if not live:
+            return Outcome(note=f"dry run: would open {url} in a new tab of {where}")
+        code, said = await asyncio.to_thread(self.start, argv)
+        if code != 0:
+            return Outcome(f"{mine[0].label()} would not open the page: {said or f'exit code {code}'}")
+        if win.get("focusHistoryID") != 0 and ADDRESS.fullmatch(win.get("address", "")):
+            await asyncio.to_thread(self.dispatch, ["hyprctl", "dispatch", "focuswindow", f"address:{win['address']}"])
+        return Outcome(note=f"opened {url} in a new tab of {where}")
+
     # ---- focus
 
     async def focus(self, said: str, live: bool = True, alive: Callable[[], bool] = lambda: True) -> Outcome:
@@ -298,6 +379,8 @@ class Apps:
         top = hits[0]
         if top.get("class", "").lower() in self.protected:
             return Outcome(f'{top.get("class", "")} is a protected app: {APP_NAME} does not bring it forward')
+        if r := self.rules().windows((top.get("class", ""), top.get("initialClass", "")), top.get("title", "")):
+            return Outcome(broken(r, f'{top.get("class", "")} "{top.get("title", "")[:60]}" is a window it covers'))
         if not ADDRESS.fullmatch(top.get("address", "")):
             return Outcome(f'the desk gave {top.get("class", "")} an address {APP_NAME} will not use')
         shown = {m["activeWorkspace"]["name"] for m in monitors}
@@ -336,3 +419,34 @@ class Apps:
             if hits := [c for c in windows if test(c)]:
                 return hits
         return []
+
+
+GENERIC = re.compile(r"(?:python|electron|java|node|wine|mono|dotnet|appimage)\d*(?:\.\d+)*", re.I)
+
+
+def known_apps(dirs=APP_DIRS, clients: Callable[[], list[dict]] | None = None) -> list[Known]:
+    """The apps of this desk for the user's rules: every installed entry by its name, id and window class (and its
+    command, unless that is a runtime many apps share), and the classes of the windows open now. Never raises."""
+    try:
+        entries = read_entries(dirs)
+    except OSError:
+        entries = []
+    known = [Known(e.name, frozenset({tight(n) for n in (e.name, e.id, e.short, e.wm_class, *e.classes)
+                                       if not GENERIC.fullmatch(n)} - {""})) for e in entries]
+    try:
+        windows = (clients or (lambda: _hypr("j/clients")))()
+    except Exception:
+        windows = []
+    seen = {n for k in known for n in k.names}
+    for c in windows:
+        cls = c.get("class", "")
+        if (key := tight(cls)) and key not in seen and not cls.startswith("do-it-"):
+            seen.add(key)
+            known.append(Known(cls, frozenset({key, tight(cls.rsplit(".", 1)[-1])})))
+    return known
+
+
+def user_rules(items, dirs=APP_DIRS, clients: Callable[[], list[dict]] | None = None) -> UserRules:
+    """The rules Settings saved, understood against this desk. No I/O when there are none."""
+    items = [i for i in items if i.get("text", "").strip()]
+    return compile_rules(items, known_apps(dirs, clients)) if items else UserRules()

@@ -66,6 +66,39 @@ def test_a_tag_wider_than_the_screen_still_starts_on_it():
     assert tag.place((10, 10), (5000, 26), SCREEN).x == tag.EDGE
 
 
+def _island():
+    from do_it.island import Shape
+    from do_it.island.motion import SHADOW, Rect, Screen, capsule_for
+
+    r = capsule_for(Shape.PILL, Screen("eDP-1", Rect(*SCREEN), 30, 0, 1022.0)).rect.grown(SHADOW)
+    return (r.x, r.y, r.w, r.h)
+
+
+def _over(p, size, r) -> bool:
+    return p.x < r[0] + r[2] and r[0] < p.x + size[0] and p.y < r[1] + r[3] and r[1] < p.y + size[1]
+
+
+def test_the_tag_never_lands_under_the_island_at_the_bottom():
+    island = _island()
+    x0, y0, w, h = island
+    assert _over(tag.place((900, y0 - 30), SIZE, SCREEN), SIZE, island), "without being told, it would"
+    for x in range(int(x0) - 150, int(x0 + w) + 50, 23):
+        for y in range(int(y0) - 120, 1080, 9):
+            p = tag.place((x, y), SIZE, SCREEN, island)
+            assert not _over(p, SIZE, island), (x, y, p)
+            assert tag.EDGE <= p.y <= 1080 - SIZE[1] - tag.EDGE
+    p = tag.place((900, y0 - 30), SIZE, SCREEN, island)
+    assert p.corner[0] == "b" and p.y + SIZE[1] <= y0, "above the pointer, which is above the island"
+    assert tag.place((300, 500), SIZE, SCREEN, island) == tag.place((300, 500), SIZE, SCREEN), "elsewhere: as before"
+
+
+def test_a_docked_tag_takes_no_side_that_is_under_the_island():
+    island = _island()
+    region = (860.0, 700.0, 200.0, 240.0)  # just above the island: "below the region" would land on it
+    spot = tag.dock(region, SIZE, SCREEN, island)
+    assert spot is not None and not _over(spot, SIZE, island)
+
+
 def test_the_tag_appears_with_a_small_overshoot_and_leaves_faster_than_it_came():
     t = tag.NameTag()
     assert not t.visible(0.0) and t.opacity(0.0) == 0

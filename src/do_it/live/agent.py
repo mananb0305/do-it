@@ -18,14 +18,14 @@ import json
 import logging
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from io import BytesIO
 from typing import Any
 
 from PIL import Image, ImageChops
 
 from ..clock import stamp
-from ..commands import MAX_LABEL_CHARS, POINTER, Command, Rejected, parse_line, quote, split_label
+from ..commands import MAX_LABEL_CHARS, POINTER, SHOW_VERBS, Command, Rejected, parse_line, quote, split_label
 from ..control import Phase, refusal
 from ..decide.base import Question
 from ..teach import TECHNIQUES, signoff
@@ -136,6 +136,12 @@ def live_prompt(platform: str, profile: str = "", name: str = "") -> str:
 # A quoted string is skipped whole, so typed text and labels are never read for targets.
 REF = re.compile(r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|@(?:"([^"]+)"|'([^']+)'|(t\d+)\b)''')
 CLICKS = re.compile(r"(click|double|drag|reflex click)\b", re.I)
+# Lines whose effect is not a change on this screen right after them: drawing, waiting, an app opening on its own
+# workspace, a standing order that acts later.
+UNSEEN = SHOW_VERBS | {"wait", "open", "reflex"}
+# The model ending a turn as if the request were done.
+DONE = re.compile(r"\b(done|finished|completed?|all set|there you go|success\w*|i(?:['’]ve| have) \w+ed|ho gaya)\b|हो गया", re.I)
+DONE_NOTE = "[Do It note] Your last act changed nothing on screen: check before you say it is done."
 RAW_TOLERANCE_PX = 16
 # A request stays open this long after the user last spoke or typed, or the model last used a tool.
 REQUEST_IDLE_S = 20.0
@@ -144,6 +150,8 @@ REQUEST_IDLE_S = 20.0
 BURST_MS, SPEECH_MS, GAP_MS = 100, 150, 100
 # How long an act waits for the user to let go of the talk key.
 TALK_WAIT_S = 60.0
+# Answers kept by call id: a resumed session can hand a call back, and it is answered again, never run again.
+ANSWERED = 64
 log = logging.getLogger(__name__)
 
 
@@ -254,6 +262,9 @@ class LiveAgent:
         self.trace: list[dict[str, Any]] = []
         self.metrics = LiveMetrics()
         self.refs: dict[str, Found] = {}
+        self.answered: dict[str, dict | None] = {}  # call id -> its answer, None while it runs; oldest first
+        self.unchecked: asyncio.Task | None = None  # how the screen took the last act that should change it, until a check
+        self.noted = False  # the done note went to the model in this turn of the user's
         self.tasks: set[asyncio.Task] = set()
         self.loops: list[asyncio.Task] = []
         self.audio_q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=500)
@@ -315,6 +326,7 @@ class LiveAgent:
     async def request(self, text: str) -> None:
         """A request the user typed."""
         self.open_request()
+        self.noted = False
         self.s.authority.decline()
         self.s.asked(time.monotonic(), text)
         log.info("user typed: %s", text)
@@ -427,6 +439,7 @@ class LiveAgent:
             t.add_done_callback(self.tasks.discard)
         elif ev.kind == "transcript_in":
             self.open_request()
+            self.noted = False
             self.s.authority.decline()
             self.s.asked(time.monotonic())  # one request is many turns: earlier words still hold a send
             self.user_text = (self.user_text + ev.text) if not ev.final else ev.text
@@ -463,6 +476,10 @@ class LiveAgent:
                 log.info("agent: %s", self.agent_text[-400:].strip())
                 self.trace.append({"t": round(s.clock.now(), 3), "agent": self.agent_text[-200:]})
                 await s.emit("live.transcript", role="agent", text=self.agent_text[-400:], final=True)
+            if not self.noted and DONE.search(self.agent_text) and self.unseen():
+                self.noted, self.unchecked = True, None
+                self.open_request()
+                await self.backend.send_text(DONE_NOTE)
             self.agent_text = ""
             await s.emit("live.activity", who="agent", active=False)
         elif ev.kind == "usage" and ev.usage:
@@ -473,6 +490,13 @@ class LiveAgent:
 
     # ------------------------------------------------------------------- tools
     async def _tool(self, ev: LiveEvent) -> None:
+        if ev.call_id in self.answered:
+            if (answer := self.answered[ev.call_id]) is not None:
+                log.info("tool %s %s again: answered as before", ev.name, ev.call_id)
+                await self._reply(ev, answer)
+            return
+        if ev.call_id:
+            self.answered[ev.call_id] = None
         t0 = self.s.clock.now()
         self.last_tool_t = t0
         handler = {"act": self.tool_act, "find": self.tool_find, "check": self.tool_check, "say": self.tool_say, "task": self.tool_task}.get(ev.name)
@@ -497,15 +521,20 @@ class LiveAgent:
         if not why:
             self.open_request()  # the model is still working on it
         log.info("tool %s %s -> %s", ev.name, json.dumps(ev.args), json.dumps(result, default=str))
+        frame = self.s.ring.newest() if "reaction" in result else None  # the screen the act settled on
         stamp("live_tool", name=ev.name, ok=bool(result.get("ok", True)), received_mono=self.s.clock.to_mono(t0),
               done_mono=self.s.clock.to_mono(done))
         self.metrics.tool_calls.append({"t": t0, "done_t": done, "name": ev.name, "args": ev.args, "ok": bool(result.get("ok", True))})
         self.trace.append({"t": round(t0, 3), "ms": round((done - t0) * 1000), "tool": ev.name, "args": ev.args, "result": result})
-        await self._reply(ev, result)
+        await self._reply(ev, result, frame)
 
-    async def _reply(self, ev: LiveEvent, result: dict) -> None:
+    async def _reply(self, ev: LiveEvent, result: dict, frame: Frame | None = None) -> None:
+        if ev.call_id:
+            self.answered[ev.call_id] = result
+            while len(self.answered) > ANSWERED:
+                del self.answered[next(iter(self.answered))]
         try:
-            await self.backend.send_tool_result(ev.call_id, ev.name, result)
+            await self.backend.send_tool_result(ev.call_id, ev.name, result, frame)
         except Exception as exc:
             self.metrics.errors.append(f"tool reply: {exc}"[:200])
 
@@ -574,13 +603,25 @@ class LiveAgent:
         except TimeoutError:
             return {"ok": False, "done": done, "error": "the user is still holding the talk key"}
         async with self.act_lock:
-            before = self.s.reflex
+            before, since = self.s.reflex, self.s.clock.now()
             result = await self._act(lines, done)
             if (reflex := self.s.reflex) is not None and reflex is not before:
                 watcher = asyncio.create_task(self._watch_reflex(reflex))
                 self.tasks.add(watcher)
                 watcher.add_done_callback(self.tasks.discard)
+            if self.s.capture is not None and any(line.split()[0] not in UNSEEN for line in lines[:len(done)]):
+                self.unchecked = asyncio.create_task(self.s.settled(since))
+                # Video can reach the model before or after this result: the result itself carries the screen the act made.
+                if self.backend.act_frames and (reaction := await self.unchecked):
+                    result["reaction"] = asdict(reaction)
         return result | await self._desk()
+
+    def unseen(self) -> bool:
+        """The screen settled with no change after the last act that should have changed it, and no check came since."""
+        u = self.unchecked
+        if u is None or not u.done() or u.cancelled() or u.exception() is not None:
+            return False
+        return (r := u.result()) is not None and r.first_change_ms is None
 
     async def _act(self, lines: list[str], done: list[str]) -> dict:
         for line in lines[:12]:
@@ -622,6 +663,7 @@ class LiveAgent:
         p = answers[0].probability if answers else None
         if p is None:
             return {"ok": False, "error": "no answer"}
+        self.unchecked = None
         return {"ok": True, "answer": "yes" if p >= 0.5 else "no", "probability": round(p, 2)}
 
     async def tool_say(self, text: str = "") -> dict:

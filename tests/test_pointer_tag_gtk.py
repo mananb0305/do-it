@@ -39,6 +39,8 @@ SCRIPT = textwrap.dedent("""
         def press(self): return self.pressed
         rects = []
         def placed(self, rect): self.rects.append(rect)
+        island = None
+        def avoid(self): return self.island
 
     t = [100.0]
     src = Source()

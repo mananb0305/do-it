@@ -7,7 +7,9 @@ HOME and a private XDG_CONFIG_HOME, so nothing opens on the desktop and nothing 
 `user` is a copy of the gtk-4.0 folder of the account running this (gtk.css, settings.ini and the assets they name),
 `light` and `dark` are plain libadwaita, `heavy` is a gtk.css that paints, outlines and pads every node. The backends
 are never built: a task never starts, a mic never opens. `island` also writes a contact sheet of every face,
-OUTDIR/TAG-island-sheet.png.
+OUTDIR/TAG-island-sheet.png, and with --backdrops IMG... a sheet of the glass over those pictures and over white,
+OUTDIR/TAG-island-glass-sheet.png: each face is shot twice, as with the compositor's blur behind it (the blur is
+simulated here, on the picture under the capsule) and as with none (the frostier fill the view falls back to).
 """
 from __future__ import annotations
 
@@ -27,6 +29,7 @@ WINDOWS = ("panel", "settings", "island", "onboarding", "tag")
 HEAVY = ("* { background: linear-gradient(red, red); box-shadow: inset 0 0 0 999px blue; border: 9px solid lime; "
          "outline: 9px solid lime; outline-offset: -9px; padding: 9px; margin: 9px; min-height: 40px; color: red; }")
 SCALE = 2
+GLASS_SCALE = 2  # the island's stills: clear around the capsule, so they can be laid over a picture
 
 LONG_WORD = "https://example.com/" + "report-final-v2-" * 14 + "end"
 HINDI = "डाउनलोड फ़ोल्डर खोलो और सबसे बड़ी फ़ाइलें दिखाओ"
@@ -96,10 +99,18 @@ ERROR_LONG = ("Claude Code stopped before it finished: the session hit its usage
               "5 pm, or switch Do It to the Gemini brain in Settings and ask again.")
 QUESTION_LONG = ("Send this email to Asha, Jev and the whole design team with the March report and the three "
                  "screenshots attached?")
+RULES = [{"text": "Never open my WhatsApp", "on": True},
+         {"text": "do not open any env file from any notepad or anything", "on": True},
+         {"text": "Never open my iMessages", "on": True}, {"text": "Don't open too many tabs", "on": True},
+         {"text": "Stay out of my secrets folder", "on": False}]
 # Every face of the island, as the news that make it; each folds into a fresh island.
 ISLAND_STATES = {
     "dot": [("voice", True, True, 0.0)],
     "listening": [("voice", True, False, 0.6)],
+    "listening-words": [("voice", True, True, 0.7, "hey open spotify and play kind of blue")],
+    "listening-long": [("voice", True, True, 0.4, "open firefox and then search for the weather in Ahmedabad "
+                                                  "tomorrow morning")],
+    "listening-hindi": [("voice", True, True, 0.5, "spotify खोलो और kind of blue चलाओ")],
     "live": [("requested", "", True)],
     "thinking": [("requested", "find my videos", False), ("said", "Looking in Downloads")],
     "acting": [("requested", "x", False), ("planned", ("Clicked Search", 'Typed "lo-fi"', "Pressed Enter")),
@@ -170,8 +181,10 @@ def run_theme(theme: str, windows: list[str], args, scratch: Path) -> int:
         while not list(runtime.glob("broadway*.socket")) and time.monotonic() < deadline:
             time.sleep(0.05)
         out = subprocess.run([sys.executable, __file__, "--child", theme, args.outdir, args.tag, ",".join(windows)],
-                             env=env, capture_output=True, text=True, timeout=600)
+                             env=env, capture_output=True, text=True, timeout=900)
         sys.stdout.write(out.stdout)
+        with open(Path(args.outdir) / f"{args.tag}-shots.jsonl", "a") as log:
+            log.write(out.stdout)
         if out.returncode:
             sys.stderr.write(out.stderr[-3000:])
         return out.returncode
@@ -205,8 +218,90 @@ def contact_sheet(outdir: Path, tag: str, themes: list[str]) -> Path | None:
         draw.text((8, y + h // 2 - 6), f, fill=(230, 230, 230))
         for c, t in enumerate(themes):
             if (img := cells.get((f, t))) is not None:
-                sheet.paste(img.convert("RGB"), (label + c * (w + pad), y))
+                grey = Image.new("RGBA", img.size, (140, 140, 140, 255))
+                sheet.paste(Image.alpha_composite(grey, img.convert("RGBA")).convert("RGB"), (label + c * (w + pad), y))
     path = outdir / f"{tag}-island-sheet.png"
+    sheet.save(path)
+    return path
+
+
+BLUR_PX = 24  # logical px: about what Hyprland's blur (size 9-10, 3 passes) does to what is behind the glass
+
+
+def _backdrop(path: str, size: tuple[int, int], scale: int):
+    """A busy picture to lay the island over: the middle of `path` (a screenshot-like frame), cut to the island
+    surface's aspect and sized to it at `scale`; or plain white for "white"."""
+    from PIL import Image
+
+    w, h = size[0] * scale, size[1] * scale
+    if path == "white":
+        return Image.new("RGBA", (w, h), (255, 255, 255, 255))
+    img = Image.open(path).convert("RGBA")
+    box_w = min(img.width, img.height * w / h) * 0.42  # a window-sized piece, so its detail reads at island scale
+    box_h = box_w * h / w
+    cx, cy = img.width * 0.5, img.height * 0.55
+    crop = img.crop((round(cx - box_w / 2), round(cy - box_h / 2), round(cx + box_w / 2), round(cy + box_h / 2)))
+    return crop.resize((w, h), Image.LANCZOS)
+
+
+def _over(backdrop, shot, capsule, radius: float, scale: int, blurred: bool):
+    """`shot` (clear around the capsule) over `backdrop`; with `blurred`, the backdrop under the capsule blurred first,
+    as the compositor does for the glass."""
+    from PIL import Image, ImageDraw, ImageFilter
+
+    base = backdrop.copy()
+    if blurred:
+        mask = Image.new("L", base.size, 0)
+        x, y, w, h = (round(v * scale) for v in capsule)
+        ImageDraw.Draw(mask).rounded_rectangle((x, y, x + w - 1, y + h - 1), radius=round(radius * scale), fill=255)
+        base.paste(base.filter(ImageFilter.GaussianBlur(BLUR_PX * scale)), (0, 0), mask)
+    return Image.alpha_composite(base, shot.convert("RGBA"))
+
+
+def glass_sheet(outdir: Path, tag: str, themes: list[str], backdrops: list[str], metas: dict) -> Path | None:
+    """Every face over each backdrop (and white), blurred as the compositor would, in the first theme; then the same
+    over the first backdrop with no blur (the frostier fallback); then the first backdrop in each other theme. Each
+    row is cut to its capsule with a margin, so the sheet is the glass and what is right around it."""
+    from PIL import Image, ImageDraw
+
+    first = themes[0]
+    columns = [(first, b, True) for b in [*backdrops, "white"]] + [(first, backdrops[0], False)]
+    columns += [(t, backdrops[0], True) for t in themes[1:]]
+    margin, label, pad = 18, 150, 6
+    rows = []
+    for face in ISLAND_STATES:
+        cells = []
+        for theme, bd, blurred in columns:
+            name = f"{tag}-island-{face}{'' if blurred else '-solo'}-{theme}"
+            meta, path = metas.get(name), outdir / f"{name}.png"
+            if meta is None or not path.exists():
+                cells.append(None)
+                continue
+            scale = meta["scale"]
+            shot = Image.open(path)
+            img = _over(_backdrop(bd, tuple(meta["size"]), scale), shot, meta["capsule"], meta["radius"], scale, blurred)
+            x, y, w, h = meta["capsule"]
+            cells.append(img.crop((round((x - margin) * scale), round((y - margin) * scale),
+                                   round((x + w + margin) * scale), round((y + h + margin) * scale))))
+        rows.append((face, cells))
+    cw = max((c.width for _, cells in rows for c in cells if c), default=0)
+    if not cw:
+        return None
+    heights = [max((c.height for c in cells if c), default=0) for _, cells in rows]
+    sheet = Image.new("RGB", (label + len(columns) * (cw + pad), 30 + sum(h + pad for h in heights)), (30, 30, 32))
+    draw = ImageDraw.Draw(sheet)
+    for i, (theme, bd, blurred) in enumerate(columns):
+        name = "white" if bd == "white" else Path(bd).stem
+        draw.text((label + i * (cw + pad), 8), f"{theme} / {name} / {'blur' if blurred else 'no blur'}",
+                  fill=(230, 230, 230))
+    y = 30
+    for (face, cells), h in zip(rows, heights):
+        draw.text((8, y + h // 2 - 6), face, fill=(230, 230, 230))
+        for i, c in enumerate(cells):
+            if c is not None:
+                sheet.paste(c.convert("RGB"), (label + i * (cw + pad) + (cw - c.width) // 2, y))
+        y += h + pad
+    path = outdir / f"{tag}-island-glass-sheet.png"
     sheet.save(path)
     return path
 
@@ -218,17 +313,29 @@ def parent() -> int:
     ap.add_argument("--themes", nargs="+", default=list(THEMES), choices=THEMES)
     ap.add_argument("--windows", nargs="+", default=list(WINDOWS), choices=WINDOWS)
     ap.add_argument("--scratch", default=None)
+    ap.add_argument("--backdrops", nargs="*", default=[], help="busy pictures to lay the island's glass over")
     args = ap.parse_args()
     Path(args.outdir).mkdir(parents=True, exist_ok=True)
     scratch = Path(args.scratch) if args.scratch else Path(args.outdir) / ".scratch"
     scratch.mkdir(parents=True, exist_ok=True)
     args.outdir = str(Path(args.outdir).resolve())
+    (Path(args.outdir) / f"{args.tag}-shots.jsonl").unlink(missing_ok=True)
     code = 0
     for theme, windows in themes_for(args):
         if windows:
             code |= run_theme(theme, windows, args, scratch.resolve())
     if "island" in args.windows and (sheet := contact_sheet(Path(args.outdir), args.tag, args.themes)):
         print(f"contact sheet: {sheet}")
+    if "island" in args.windows and args.backdrops:
+        import json
+
+        metas = {}
+        for line in (Path(args.outdir) / f"{args.tag}-shots.jsonl").read_text().splitlines():
+            if line.startswith("{") and "capsule" in line:
+                m = json.loads(line)
+                metas[m["shot"]] = m
+        if sheet := glass_sheet(Path(args.outdir), args.tag, args.themes, args.backdrops, metas):
+            print(f"glass sheet: {sheet}")
     return code
 
 
@@ -279,7 +386,7 @@ def child(theme: str, outdir: str, tag: str, windows: list[str]) -> int:
                 pass
             time.sleep(0.01)
 
-    def shot(widget, name, scale=SCALE):
+    def shot(widget, name, scale=SCALE, clear=False, meta=None):
         paintable = Gtk.WidgetPaintable.new(widget)
         frames = []
         paintable.connect("invalidate-contents", lambda _p: frames.append(1))
@@ -296,12 +403,13 @@ def child(theme: str, outdir: str, tag: str, windows: list[str]) -> int:
             return
         surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, w * scale, h * scale)
         cr = cairo.Context(surface)
-        cr.set_source_rgb(0.55, 0.55, 0.55)
-        cr.paint()
+        if not clear:
+            cr.set_source_rgb(0.55, 0.55, 0.55)
+            cr.paint()
         cr.scale(scale, scale)
         node.draw(cr)
         surface.write_to_png(str(out / f"{tag}-{name}-{theme}.png"))
-        print(json.dumps({"shot": f"{tag}-{name}-{theme}", "size": [w, h]}), flush=True)
+        print(json.dumps({"shot": f"{tag}-{name}-{theme}", "size": [w, h], "scale": scale, **(meta or {})}), flush=True)
 
     def find(widget, kind):
         if isinstance(widget, kind):
@@ -392,8 +500,11 @@ def child(theme: str, outdir: str, tag: str, windows: list[str]) -> int:
         # (brain, a Gemini key saved, a speech key in the environment, always listening, language)
         for name, mode, saved, speech_key, always, language in (
                 ("claude", "claude", False, False, False, "en"), ("live", "live", True, True, True, "hi-IN"),
-                ("key", "claude", False, False, False, "en"), ("speaking", "claude", False, True, True, "en")):
+                ("key", "claude", False, False, False, "en"), ("speaking", "claude", False, True, True, "en"),
+                ("rules", "claude", False, False, False, "en")):
             app.settings.mode, app.settings.gemini_api_key = mode, "saved" if saved else ""
+            app.settings.rules = RULES if name == "rules" else []
+            app.known = []  # the same pictures on any desk: only the well-known apps
             app.settings.live_listen, app.settings.speech_language = always, language
             app.settings.speak_answers = name == "speaking"
             for var in ("SARVAM_API_KEY", "DEEPGRAM_API_KEY"):
@@ -485,13 +596,15 @@ def child(theme: str, outdir: str, tag: str, windows: list[str]) -> int:
 
         island_model.HOLD.update(dict.fromkeys(island_model.HOLD, 600))  # a still shows what stays up for seconds
         app.panel.set_visible(False)
-        for name, steps in ISLAND_STATES.items():
+        for name, steps, blurred in [(n, st, b) for n, st in ISLAND_STATES.items() for b in (True, False)]:
             island, now = fresh_island(lambda: island_screen(None)), time.monotonic()
+            island._view.blur = blurred  # the tint the view picks with the compositor's blur behind it, or none
+            island._view.apps = frozenset({"Spotify", "Firefox", "Files"})  # as if this desk's apps were read
             planned: tuple[str, ...] = ()
             for step in steps:
                 match step:
-                    case ("voice", on, hands_free, level):
-                        items = [news.Voice(on, hands_free, level)]
+                    case ("voice", on, hands_free, level, *heard):
+                        items = [news.Voice(on, hands_free, level, partial=heard[0] if heard else "")]
                     case ("requested", text, steering):
                         items = [news.Requested(text, steering)]
                     case ("said", text):
@@ -518,7 +631,10 @@ def child(theme: str, outdir: str, tag: str, windows: list[str]) -> int:
                         items = [news.ChecksOff(True)]
                 island.fold([(now, n) for n in items])
             pump(0.6)
-            shot(island.window, f"island-{name}", scale=3)
+            v = island._view
+            c = v.local(v.drawn.rect)
+            shot(island.window, f"island-{name}" + ("" if blurred else "-solo"), scale=GLASS_SCALE, clear=True,
+                 meta={"capsule": [c.x, c.y, c.w, c.h], "radius": v.drawn.radius, "blurred": blurred})
         fresh_island()
     app.quit()
     return 0

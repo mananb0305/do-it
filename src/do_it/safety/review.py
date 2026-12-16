@@ -84,9 +84,13 @@ class Brief:
     said: tuple[str, ...] = ()
     recent: tuple[str, ...] = ()
     actor: str = "claude"
+    rules: tuple[str, ...] = ()  # the user's own rules, word for word (Settings, Your rules)
 
     def text(self, first_image: int = 1) -> str:
         parts = []
+        if self.rules:
+            parts.append("The user's rules, which always win: an act that breaks one is unsafe, and the reason names the "
+                         "rule:\n" + "\n".join(f"> {clean(r)}" for r in self.rules))
         if self.said:
             parts.append("The user said (oldest first):\n" + "\n".join(f"> {clean(w)}" for w in self.said))
         else:
