@@ -464,9 +464,13 @@ def test_broadway_nothing_moves_when_the_desktop_asks_for_no_animations(broadway
 
 SETTINGS = APP + PREFIX + textwrap.dedent("""
     import os
+    import shutil
     from gi.repository import Pango
     for name in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
         os.environ.pop(name, None)
+    real_which = shutil.which
+    with_player = lambda tool, *a, **k: f"/usr/bin/{tool}" if tool in ("pw-play", "pacat") else real_which(tool, *a, **k)
+    shutil.which = with_player  # as on a desktop, whatever this machine has: a CI runner has no audio player
     SECRET = "AIza-secret-key-0123456789"  # gitleaks:allow (fake key)
 
     def go():
@@ -537,12 +541,10 @@ SETTINGS = APP + PREFIX + textwrap.dedent("""
         os.environ["SARVAM_API_KEY"] = "not-a-key"
         win._refresh()
         out["speak hindi keyed"] = win.speak.get_subtitle()
-        import shutil
-        real_which = shutil.which
         shutil.which = lambda tool, *a, **k: None if tool in ("pw-play", "pacat") else real_which(tool, *a, **k)
         win._refresh()
         out["speak no player"] = win.speak.get_subtitle()
-        shutil.which = real_which
+        shutil.which = with_player
         os.environ.pop("SARVAM_API_KEY")
 
         out["name row"] = [win.your_name.get_title(), win.your_name.get_subtitle(), win.name_entry.get_text()]

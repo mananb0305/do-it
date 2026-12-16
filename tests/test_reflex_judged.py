@@ -4,6 +4,7 @@ import threading
 import time
 from concurrent.futures import Future
 from io import BytesIO
+from types import SimpleNamespace
 
 import pytest
 from PIL import Image
@@ -12,6 +13,7 @@ from test_reflex_scope import GAME, RULES, Desks
 from test_safeguard_gate import arm, game_window
 
 from do_it.act.events import OSEvent
+from do_it.capture.feed import Feed
 from do_it.control import Asked, Cause, Interrupt, Source
 from do_it.decide.base import Answer
 from do_it.linux.guard import Guard
@@ -104,22 +106,31 @@ def test_it_asks_again_only_when_the_box_has_changed():
 
 
 def test_it_never_asks_faster_than_the_rate_and_one_at_a_time(monkeypatch):
-    monkeypatch.setattr("do_it.reflex.run.TUNING", dataclasses.replace(TUNING, judge_hz=10.0))
+    """On a clock the test keeps, so a loaded machine changes nothing: each wait for a frame is one tick, every tick
+    shows a new picture, and it looks more often than the rate. Only the rate holds the questions back."""
+    tick_s = 1 / 64
+    monkeypatch.setattr("do_it.reflex.run.TUNING", dataclasses.replace(TUNING, judge_hz=10.0, judge_look_s=0.02))
+    now, asked = [1000.0], []
+    monkeypatch.setattr("do_it.reflex.run.time", SimpleNamespace(monotonic=lambda: now[0], sleep=time.sleep))
     judge = Judge()
-    with Stage(BOX) as s:
-        stop = threading.Event()
 
-        def flicker():
-            while not stop.wait(STEP_S):
-                s.things = OTHER if s.things == BOX else BOX
+    def ask(question, picture):
+        asked.append(now[0])
+        return judge(question, picture)
 
-        threading.Thread(target=flicker, daemon=True).start()
-        s.start(LINE.replace("30s", "1s"), judge=judge)
+    with Stage(BOX, frames=False) as s:
+        def next_frame(seq, timeout):
+            now[0] += tick_s
+            s.things = [(110 + 2 * s.feed.seq, 70, 40, 40, RED)]  # it moves on every frame
+            s.show(now[0])
+            return Feed.wait_newer(s.feed, seq, timeout)
+
+        s.feed.wait_newer = next_frame
+        s.start(LINE.replace("30s", "1s"), judge=ask)
         assert s.running.wait(3)
-        stop.set()
-    gaps = [b[0] - a[0] for a, b in zip(judge.asked, judge.asked[1:])]
-    assert 3 <= len(judge.asked) <= 11 and min(gaps) >= 0.099
-    assert s.running.report()["questions"] == len(judge.asked)
+    gaps = [b - a for a, b in zip(asked, asked[1:])]
+    assert len(asked) == 10 and all(0.1 <= gap < 0.1 + tick_s for gap in gaps), gaps
+    assert s.running.report()["questions"] == len(asked)
 
 
 def test_questions_overlap_but_never_more_than_the_limit_are_out(monkeypatch):
