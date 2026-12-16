@@ -144,7 +144,9 @@ CONTRAST = APP + PREFIX + textwrap.dedent("""
         return (hi + 0.05) / (lo + 0.05)
 
     def shoot(window):
-        pump(0.6)
+        frames = []  # the first frame after a theme change restyles; the second shows it
+        window.add_tick_callback(lambda w, clock: frames.append(clock) or len(frames) < 2)
+        wait(lambda: len(frames) >= 2)
         paintable = Gtk.WidgetPaintable.new(window)
         w, h = window.get_width(), window.get_height()
         snapshot = Gtk.Snapshot()
@@ -179,6 +181,9 @@ CONTRAST = APP + PREFIX + textwrap.dedent("""
         app.on_settings()
         app.prefs.set_default_size(560, 1600)  # tall enough that every row is on screen
         pump(0.8)
+        # a theme change fades each row's background for 200 ms while its text changes at once: as the fade starts,
+        # the dark theme's text is on the light theme's row (contrast 1.21). Read the text once the theme is in place.
+        Gtk.Settings.get_default().set_property("gtk-enable-animations", False)
         for name, scheme in (("light", Adw.ColorScheme.FORCE_LIGHT), ("dark", Adw.ColorScheme.FORCE_DARK)):
             Adw.StyleManager.get_default().set_color_scheme(scheme)
             found = {}

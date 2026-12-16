@@ -367,9 +367,9 @@ class Running:
                 looked_at, fresh = now, False
                 coarse = see.coarse(see.pixels(newest[0]), within)
                 if looked is None or see.drift(looked, coarse) > TUNING.judge_changed:
-                    asked_at, looked = now, coarse
-                    self._asking.append(judged.Sent(self.judge(question, judged.picture(newest[0], within)),
-                                                    newest[0], coarse, now))
+                    shown = judged.picture(newest[0], within)
+                    asked_at, looked = time.monotonic(), coarse  # when it goes out: making the picture takes time
+                    self._asking.append(judged.Sent(self.judge(question, shown), newest[0], coarse, asked_at))
                     self.calls += 1
 
     def _press_judged(self, key: str, line: str, sent: judged.Sent) -> None:

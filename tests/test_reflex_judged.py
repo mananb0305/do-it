@@ -18,7 +18,7 @@ from do_it.control import Asked, Cause, Interrupt, Source
 from do_it.decide.base import Answer
 from do_it.linux.guard import Guard
 from do_it.providers.base import ProviderError
-from do_it.reflex import TUNING
+from do_it.reflex import TUNING, judged
 from do_it.types import Frame
 from do_it.safety.scope import pointed_at
 
@@ -107,11 +107,19 @@ def test_it_asks_again_only_when_the_box_has_changed():
 
 def test_it_never_asks_faster_than_the_rate_and_one_at_a_time(monkeypatch):
     """On a clock the test keeps, so a loaded machine changes nothing: each wait for a frame is one tick, every tick
-    shows a new picture, and it looks more often than the rate. Only the rate holds the questions back."""
+    shows a new picture, and it looks more often than the rate. Only the rate holds the questions back, counted from
+    when each question goes out: the first picture takes 30 ms to make, the rest none, and the second still waits."""
     tick_s = 1 / 64
     monkeypatch.setattr("do_it.reflex.run.TUNING", dataclasses.replace(TUNING, judge_hz=10.0, judge_look_s=0.02))
     now, asked = [1000.0], []
     monkeypatch.setattr("do_it.reflex.run.time", SimpleNamespace(monotonic=lambda: now[0], sleep=time.sleep))
+    made = judged.picture
+
+    def slow_first(frame, within):
+        now[0] += 0.03 if not asked else 0.0
+        return made(frame, within)
+
+    monkeypatch.setattr(judged, "picture", slow_first)
     judge = Judge()
 
     def ask(question, picture):
@@ -129,7 +137,7 @@ def test_it_never_asks_faster_than_the_rate_and_one_at_a_time(monkeypatch):
         s.start(LINE.replace("30s", "1s"), judge=ask)
         assert s.running.wait(3)
     gaps = [b - a for a, b in zip(asked, asked[1:])]
-    assert len(asked) == 10 and all(0.1 <= gap < 0.1 + tick_s for gap in gaps), gaps
+    assert len(asked) == 9 and all(0.1 <= gap < 0.1 + tick_s for gap in gaps), gaps  # the 30 ms cost a tenth
     assert s.running.report()["questions"] == len(asked)
 
 
