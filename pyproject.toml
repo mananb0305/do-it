@@ -37,7 +37,7 @@ dependencies = [
   "python-multipart==0.0.34",
   "referencing==0.37.0",
   "rpds-py==2026.9.1",
-  "sse-starlette==3.8.0",
+  "sse-starlette==4.0.0",
   "starlette==1.10.0",
   "typing-inspection==0.4.5",
   "uvicorn==0.57.0",
