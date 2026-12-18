@@ -75,8 +75,8 @@ body:
   - type: textarea
     id: doctor
     attributes:
-      label: "`do-it doctor` output (and optional `do-it profile --json`)"
-      description: Run `.venv/bin/do-it doctor` (and optionally `do-it profile --json` for KWin/shortcut issues; redact any personal window titles). Note that `do-it doctor` prints plain text.
+      label: "`do-it doctor` output (or `do-it doctor --json`)"
+      description: Run `.venv/bin/do-it doctor` or `.venv/bin/do-it doctor --json` (and optionally `do-it profile --json` for KWin/shortcut issues; redact any personal window titles).
       render: text
     validations:
       required: true

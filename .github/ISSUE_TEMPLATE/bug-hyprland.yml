@@ -65,8 +65,8 @@ body:
   - type: textarea
     id: doctor
     attributes:
-      label: "`do-it doctor` output"
-      description: Paste the output of `.venv/bin/do-it doctor`.
+      label: "`do-it doctor` output (or `do-it doctor --json`)"
+      description: Paste the output of `.venv/bin/do-it doctor` or `.venv/bin/do-it doctor --json`.
       render: text
     validations:
       required: true

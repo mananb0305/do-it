@@ -560,8 +560,7 @@ sudo pacman -S --needed python gtk4 libadwaita gtk4-layer-shell gobject-introspe
 sudo usermod -aG input $USER
 
 git clone https://github.com/mananb0305/do-it &amp;&amp; cd do-it
-python -m venv .venv
-.venv/bin/pip install -e ".[app,voice-local]"
+scripts/install.sh --app --voice-local
 .venv/bin/do-it doctor
 .venv/bin/do-it app</code></pre>
               </div>
@@ -596,8 +595,7 @@ sudo usermod -aG input $USER
 claude   # log in once for the default Claude Code brain
 
 git clone https://github.com/mananb0305/do-it &amp;&amp; cd do-it
-python -m venv .venv
-.venv/bin/pip install -e ".[app,voice-local]"
+scripts/install.sh --app --voice-local
 .venv/bin/do-it doctor
 .venv/bin/do-it app</code></pre>
               </div>

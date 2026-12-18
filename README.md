@@ -129,16 +129,15 @@ sudo usermod -aG input $USER
 # 2. The default brain: install Claude Code and log in once
 claude
 
-# 3. Clone and set up .venv (scripts/install.sh installs the brain with pinned deps)
+# 3. Clone and set up .venv (scripts/install.sh --app installs the desktop app; add --voice-local for Whisper)
 git clone https://github.com/mananb0305/do-it && cd do-it
-scripts/install.sh
-.venv/bin/pip install -e ".[app,voice-local]"   # adds the GTK4 desktop app and local Whisper
+scripts/install.sh --app --voice-local
 
 # 4. Optional: copy .env.example if you use Deepgram, Sarvam, Gemini, or other API keys
 cp .env.example .env
 
 # 5. Verify your desktop and launch the app
-.venv/bin/do-it doctor        # checks portals, KWin/Hyprland IPC, evdev, AT-SPI, and env keys
+.venv/bin/do-it doctor        # checks portals, KWin/Hyprland IPC, evdev, AT-SPI, phone, and keys (--json available)
 .venv/bin/do-it app           # the island, the panel, and the tray icon
 ```
 

@@ -25,6 +25,10 @@
     <priority>0.7</priority>
   </url>
   <url>
+    <loc>https://mananb0305.github.io/do-it/comparison.md</loc>
+    <priority>0.7</priority>
+  </url>
+  <url>
     <loc>https://mananb0305.github.io/do-it/demo.md</loc>
     <priority>0.5</priority>
   </url>

@@ -24,4 +24,5 @@ Do It watches your Linux screen, listens to your mic (Deepgram, Sarvam, local Wh
 - [Safety & Safeguard Architecture](https://mananb0305.github.io/do-it/safety.md)
 - [CLI, MCP Server & Act Grammar](https://mananb0305.github.io/do-it/cli.md)
 - [Benchmarks & Reproduction](https://mananb0305.github.io/do-it/benchmarks.md)
+- [How Do It Compares](https://mananb0305.github.io/do-it/comparison.md)
 - [Demo Recording Scripts](https://mananb0305.github.io/do-it/demo.md)
