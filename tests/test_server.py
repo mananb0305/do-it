@@ -635,8 +635,32 @@ def test_observe_and_act_tell_where_the_windows_are(monkeypatch, tmp_path):
 
 
 @linux_only
+def test_kde_observe_and_act_tell_where_the_windows_are(monkeypatch, tmp_path):
+    def summary(keys):
+        return {"windows": ['firefox "Mozilla Firefox" on 1 (newest)'], **({"keys": ["super+1: Switch to Desktop 1"]} if keys else {})}
+
+    monkeypatch.setattr("do_it.linux.hyprland.socket_path", lambda: None)
+    monkeypatch.setenv("XDG_CURRENT_DESKTOP", "KDE")
+    monkeypatch.setattr("do_it.linux.kwin.is_available", lambda: True)
+    monkeypatch.setattr("do_it.linux.kwin.summary", lambda keys: summary(keys))
+
+    async def run():
+        bridge, _ = live_bridge(monkeypatch, tmp_path, QuietUser())
+        try:
+            assert (await bridge.call("observe"))["desk"] == summary(True)
+            await bridge.call("act", lines=["wait 10"])
+            assert (await bridge.call("observe", settle=True))["desk"] == summary(False)
+        finally:
+            await bridge.close()
+
+    asyncio.run(run())
+
+
+@linux_only
 def test_off_hyprland_observe_has_no_window_list(monkeypatch, tmp_path):
     monkeypatch.setattr("do_it.linux.hyprland.socket_path", lambda: None)
+    monkeypatch.setenv("XDG_CURRENT_DESKTOP", "GNOME")
+    monkeypatch.setattr("do_it.linux.kwin.is_available", lambda: False)
 
     async def run():
         bridge, _ = live_bridge(monkeypatch, tmp_path, QuietUser())
