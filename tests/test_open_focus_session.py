@@ -150,7 +150,7 @@ def test_session_wires_kwin_and_atspi_on_kde(monkeypatch):
         s.watch = lambda: None
         asyncio.run(s.start_drive())
         assert s.windows is kwin.window_at
-        assert s.stacked is kwin.stack
+        assert s.stacked is kwin.cached_stack
         assert s.cursor is kwin.cursor_at
         assert isinstance(s.port.hand, Borrow) and s.port.hand.where is kwin.cursor_at
         assert s.press_at is atspi.press_at and s.atspi is atspi and s.controls is atspi.scan

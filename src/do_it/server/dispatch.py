@@ -407,7 +407,7 @@ class WireSink:
                 s.ink.apply([cmd], Mapping.for_frame(frame))
             return ExecResult(cmd, posted_t=s.clock.now())
         if s.local:
-            if self.live and stale(cmd, frame, s.ring.newest(), s.clock.now()):
+            if self.live and self.aim.mark is None and stale(cmd, frame, s.ring.newest(), s.clock.now()):
                 return ExecResult(cmd, error="stale_target")
             if self.live and await self.aim.check(s, cmd, frame):
                 return ExecResult(cmd, error="stale_target")

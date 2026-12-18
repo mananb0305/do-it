@@ -254,6 +254,7 @@ def test_window_at_excludes_do_it_and_returns_topmost(monkeypatch):
     assert kwin.window_at((500, 500))["address"] == "{win-2}"  # win-2 above win-1; win-3 is on desktop 2
     assert kwin.window_at((1600, 200))["address"] == "{win-pin}"  # pinned on top
     assert kwin.window_at((3000, 500)) is None
+    monkeypatch.setattr(kwin, "_run_script", lambda js, wait_reply=True: "[450, 320]")
     assert kwin.cursor_at() == (450.0, 320.0)
 
 
@@ -371,3 +372,35 @@ def test_parse_report_and_kwindesk_combos(monkeypatch):
     g = Guard({"konsole"}, desk=lambda: Desk(("konsole",), d.windows, combos=combos, focus=d.focus))
     assert g(OSEvent("key_down", key="f1"), None, ["cmd"]) is None
     assert "protected" in g(OSEvent("key_down", key="c"), None, ["control"])
+
+
+def test_kwin_cached_stack_cursor_at_and_focus_raise_window(monkeypatch):
+    from do_it.linux import kwin
+
+    kwin._invalidate_cache()
+    calls = []
+
+    def fake_run(js_body, wait_reply=True):
+        calls.append(js_body)
+        if "workspace.cursorPos" in js_body and "stackingOrder" not in js_body:
+            return "[321, 654]"
+        if "workspace.raiseWindow" in js_body:
+            return "true"
+        return json.dumps({
+            "desktop": {"id": "d1", "name": "Desktop 1", "number": 1},
+            "activeId": "{a}",
+            "wins": [{"id": "{a}", "pid": 10, "cls": "chromium", "desktopFile": "chromium",
+                      "caption": "Tab", "geo": [0, 0, 1200, 800], "minimized": False, "hidden": False,
+                      "fullScreen": False, "keepAbove": False, "onAllDesktops": False,
+                      "dock": False, "special": False, "desktopNumbers": [1]}],
+        })
+
+    monkeypatch.setattr(kwin, "_run_script", fake_run)
+    assert kwin.cursor_at() == (321.0, 654.0)
+    assert len(kwin.cached_stack(0.5)) == 1
+    assert len(kwin.cached_stack(0.5)) == 1
+    assert sum(1 for c in calls if "stackingOrder" in c and "raiseWindow" not in c) == 1
+    assert kwin.focus_window("{a}") is True
+    assert len(kwin.cached_stack(0.5)) == 1
+    assert sum(1 for c in calls if "stackingOrder" in c and "raiseWindow" not in c) == 2
+

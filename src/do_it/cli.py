@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import errno
+import os
 import sys
 import time
 from pathlib import Path
@@ -627,7 +628,25 @@ def cmd_profile(args):
     print(json.dumps(dataclasses.asdict(desk), indent=2) if args.json else profile.render(desk))
 
 
+def _load_dotenv() -> None:
+    """Load .env from the working directory or repo root without overriding explicit env vars."""
+    if "PYTEST_CURRENT_TEST" in os.environ:
+        return
+    try:
+        from dotenv import load_dotenv
+    except ImportError:
+        return
+    seen: set[Path] = set()
+    for candidate in (Path.cwd() / ".env", Path(__file__).resolve().parents[2] / ".env"):
+        resolved = candidate.resolve()
+        if resolved in seen or not resolved.is_file():
+            continue
+        seen.add(resolved)
+        load_dotenv(resolved, override=False)
+
+
 def main(argv: list[str] | None = None) -> int:
+    _load_dotenv()
     args = build_parser().parse_args(argv)
     return int(args.func(args) or 0)
 

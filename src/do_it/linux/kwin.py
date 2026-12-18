@@ -7,11 +7,58 @@ import json
 import os
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 IFACE = "dev.doit.KWin"
 MOD_NAMES = ((64, "super"), (4, "ctrl"), (8, "alt"), (1, "shift"))
 _LOCK = threading.Lock()
+_CACHE_LOCK = threading.Lock()
+_STACK_CACHE: tuple[float, list[dict]] | None = None
+
+_CURSOR_SCRIPT = """
+try {
+  const cur = workspace.cursorPos;
+  __reply(JSON.stringify([Number(cur.x), Number(cur.y)]));
+} catch (e) {
+  __reply({__error: String(e)});
+}
+"""
+
+_STACK_SCRIPT = """
+try {
+  const cd = workspace.currentDesktop;
+  const a = workspace.activeWindow;
+  const wins = [];
+  for (const w of workspace.stackingOrder) {
+    if (w.dock || w.specialWindow) continue;
+    const g = w.frameGeometry;
+    wins.push({
+      id: String(w.internalId),
+      pid: Number(w.pid || 0),
+      cls: String(w.resourceClass || ""),
+      desktopFile: String(w.desktopFileName || ""),
+      caption: String(w.caption || ""),
+      geo: [Number(g.x), Number(g.y), Number(g.width), Number(g.height)],
+      minimized: Boolean(w.minimized),
+      hidden: Boolean(w.hidden),
+      fullScreen: Boolean(w.fullScreen),
+      keepAbove: Boolean(w.keepAbove),
+      onAllDesktops: Boolean(w.onAllDesktops),
+      dock: false,
+      special: false,
+      desktopNumbers: w.desktops ? w.desktops.map(d => Number(d.x11DesktopNumber)) : []
+    });
+  }
+  __reply({
+    desktop: cd ? {id: String(cd.id), name: String(cd.name), number: Number(cd.x11DesktopNumber)} : {id: "", name: "", number: 1},
+    activeId: a ? String(a.internalId) : "",
+    wins: wins
+  });
+} catch (e) {
+  __reply({__error: String(e)});
+}
+"""
 
 # Qt::KeyboardModifier bits -> Hyprland modmask bits (matches hyprland.MOD_NAMES & guard.MODMASK)
 _QT_MODS = (
@@ -329,6 +376,28 @@ def stack(monitors_list: list[dict] | None = None, clients_list: list[dict] | No
     return sorted(shown, key=rank)
 
 
+def _invalidate_cache() -> None:
+    global _STACK_CACHE
+    with _CACHE_LOCK:
+        _STACK_CACHE = None
+
+
+def cached_stack(max_age_s: float = 0.08) -> list[dict]:
+    """Visible windows ordered bottom to top, cached briefly for high-rate frame masking."""
+    global _STACK_CACHE
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        if _STACK_CACHE is not None and now - _STACK_CACHE[0] <= max_age_s:
+            return _STACK_CACHE[1]
+    reply = _check_reply_error(_run_script(_STACK_SCRIPT, wait_reply=True), "cached_stack")
+    raw = json.loads(reply)
+    ws_num = str(int((raw.get("desktop") or {}).get("number") or 1))
+    stacked = stack([{"activeWorkspace": {"name": ws_num}}], normalize_clients(raw))
+    with _CACHE_LOCK:
+        _STACK_CACHE = (time.monotonic(), stacked)
+    return stacked
+
+
 def window_at(point: tuple[float, float] | None) -> dict | None:
     """Topmost window at `point` (logical px), or the active window when `point` is None.
     Do It's own windows (do-it-*) are excluded."""
@@ -348,7 +417,8 @@ def window_at(point: tuple[float, float] | None) -> dict | None:
 
 def cursor_at() -> tuple[float, float]:
     """Real pointer position in screen logical pixels."""
-    cur = query_desk()["cursor"]
+    reply = _check_reply_error(_run_script(_CURSOR_SCRIPT, wait_reply=True), "cursor_at")
+    cur = json.loads(reply)
     return float(cur[0]), float(cur[1])
 
 
@@ -408,6 +478,7 @@ def focus_window(address: str) -> bool:
         "!w.desktops.includes(workspace.currentDesktop)) {\n"
         "        workspace.currentDesktop = w.desktops[0];\n"
         "      }\n"
+        "      if (typeof workspace.raiseWindow === 'function') workspace.raiseWindow(w);\n"
         "      workspace.activeWindow = w;\n"
         "      found = true;\n"
         "      break;\n"
@@ -419,6 +490,7 @@ def focus_window(address: str) -> bool:
         "}\n"
     )
     reply = _check_reply_error(_run_script(js, wait_reply=True), "focus_window")
+    _invalidate_cache()
     return reply == "true"
 
 
@@ -462,6 +534,7 @@ def place_window(address_or_pid: str | int, x: float, y: float, w: float, h: flo
         "}\n"
     )
     reply = _check_reply_error(_run_script(js, wait_reply=True), "place_window")
+    _invalidate_cache()
     return reply == "true"
 
 
@@ -479,6 +552,7 @@ def switch_desktop(n: int) -> bool:
         try:
             kwin_obj = DBusAddress("/KWin", bus_name="org.kde.KWin", interface="org.kde.KWin")
             call(conn, new_method_call(kwin_obj, "setCurrentDesktop", "i", (int(n),)))
+            _invalidate_cache()
             return True
         finally:
             conn.close()

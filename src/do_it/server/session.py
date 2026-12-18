@@ -1066,7 +1066,7 @@ class Session:
             from ..act.borrow import Borrow
 
             self.windows = kwin.window_at
-            self.stacked = kwin.stack
+            self.stacked = kwin.cached_stack
             self.cursor = kwin.cursor_at
             self.port.hand = Borrow(kwin.cursor_at, lambda: self.monitor.moved_at if self.monitor else None)
             wire_atspi = True

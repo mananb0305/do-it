@@ -188,9 +188,14 @@ def browser_kind(c: dict) -> str:
                  if any(w in names for w in words)), "")
 
 
+def _usable_window(c: dict) -> bool:
+    """Mapped or minimized windows (not hidden/Do It's own), so KDE minimized windows can still be raised."""
+    return (c.get("mapped", True) or bool(c.get("minimized"))) and not c.get("hidden") and not c.get("class", "").startswith("do-it-")
+
+
 def browser_window(clients: list[dict]) -> dict | None:
     """The browser window in front, else the one focused most recently."""
-    found = [c for c in clients if c.get("mapped", True) and browser_kind(c) and not c.get("class", "").startswith("do-it-")]
+    found = [c for c in clients if _usable_window(c) and browser_kind(c)]
     return min(found, key=lambda c: c.get("focusHistoryID", 0), default=None)
 
 
@@ -356,8 +361,8 @@ class Apps:
             before = {c["address"] for c in seen}
         except Exception:
             seen, before = [], None  # no way to see windows here
-        # the app's windows open now: an app that only raises its own is followed to it
-        had = {c["address"] for c in seen if self.space and c.get("mapped", True)
+        # the app's windows open now: an app that only raises its own is followed to it (even on KDE or when minimized)
+        had = {c["address"] for c in seen if not c.get("class", "").startswith("do-it-")
                and c.get("class", "").lower() in e.classes}
         if self.space and before is not None:
             await self._in_space(self.space.show)
@@ -375,6 +380,13 @@ class Apps:
             return await self.follow(found[0], matched)
         if self.space:
             self.space.adopt(found[0])
+        elif ADDRESS.fullmatch(found[0].get("address", "")):
+            try:
+                front = (await asyncio.to_thread(self.active) or {}).get("address")
+            except Exception:
+                front = None
+            if front != found[0]["address"]:
+                await asyncio.to_thread(self._raise, found[0]["address"])
         return Outcome(note=f"started {matched}; its window: {describe(*found, found[0]['address'])}")
 
     async def follow(self, c: dict, matched: str) -> Outcome:
@@ -451,17 +463,18 @@ class Apps:
                 stranger = stranger or time.monotonic()
                 if time.monotonic() - stranger >= GRACE_S:
                     return new[-1], shown
-            old = [c for c in clients if c.get("address") in had and c.get("mapped", True)]
+            old = [c for c in clients if c.get("address") in had and _usable_window(c)]
             if old:
                 try:
                     front = (await asyncio.to_thread(self.active) or {}).get("address")
                 except Exception:
                     front = None
-                if raised := next((c for c in old if c["address"] == front), None):
+                if raised := next((c for c in old if c.get("mapped", True) and c["address"] == front), None):
                     return raised, shown
             if not alive():
                 return None
-            if time.monotonic() - start >= self.wait_s:
+            wait_limit = min(self.wait_s, 2.0) if old and not self.space else self.wait_s
+            if time.monotonic() - start >= wait_limit:
                 return (min(old, key=lambda c: c.get("focusHistoryID", 0)), shown) if old else None
             await asyncio.sleep(self.poll_s)
 
@@ -497,7 +510,7 @@ class Apps:
         code, said = await asyncio.to_thread(self.start, argv)
         if code != 0:
             return Outcome(f"{mine[0].label()} would not open the page: {said or f'exit code {code}'}")
-        if win.get("focusHistoryID") != 0 and ADDRESS.fullmatch(win.get("address", "")):
+        if (win.get("focusHistoryID") != 0 or win.get("minimized")) and ADDRESS.fullmatch(win.get("address", "")):
             await asyncio.to_thread(self._raise, win["address"])
         return Outcome(note=f"opened {url} in a new tab of {where}")
 
@@ -531,7 +544,7 @@ class Apps:
             clients, monitors = await asyncio.to_thread(lambda: (self.clients(), self.monitors()))
         except Exception as exc:
             return Outcome(f"focus needs {_desk_name()}, which cannot be read here ({exc})")
-        windows = [c for c in clients if c.get("mapped", True) and not c.get("class", "").startswith("do-it-")]
+        windows = [c for c in clients if _usable_window(c)]
         entries = await asyncio.to_thread(read_entries, self.dirs)
         hits = self.windows_named(windows, entries, said)
         if not hits:

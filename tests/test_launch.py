@@ -425,3 +425,40 @@ def test_known_apps_uses_kwin_clients_on_kde(entries, monkeypatch):
     monkeypatch.setattr("do_it.linux.kwin.clients", lambda: [{"class": "org.kde.dolphin"}])
     known = known_apps([(d, False) for d in entries])
     assert any("dolphin" in k.names for k in known)
+
+
+def test_kde_open_raises_new_background_window_and_follows_existing_window(entries, monkeypatch):
+    uuid_new = "{aaaaaaaa-1111-2222-3333-444444444444}"
+    uuid_old = "{bbbbbbbb-1111-2222-3333-444444444444}"
+    monkeypatch.setattr("do_it.linux.desktop", lambda: "kde")
+    monkeypatch.setattr("do_it.linux.kwin.monitors", lambda: [{"activeWorkspace": {"name": "1"}}])
+    monkeypatch.setattr("do_it.linux.kwin.active_window", lambda: {"address": "{other}"})
+    raised = []
+    monkeypatch.setattr("do_it.linux.kwin.focus_window", lambda addr: raised.append(addr) or True)
+
+    # New window opens in background (active != uuid_new): Apps.open raises it
+    t0 = [None]
+
+    def clients_new():
+        if t0[0] is None:
+            t0[0] = time.monotonic()
+            return []
+        return [window("chromium", "New Tab", ws="1", address=uuid_new, focus=1)]
+
+    monkeypatch.setattr("do_it.linux.kwin.clients", clients_new)
+    a = Apps(dirs=[(d, False) for d in entries], spawn=lambda argv: (0, ""), wait_s=0.3, poll_s=0.01)
+    out = opened(a, "chromium")
+    assert out.error is None and raised == [uuid_new]
+
+    # Existing minimized window: open follows & raises it, and focus finds & raises minimized windows
+    raised.clear()
+    min_win = {**window("chromium", "Work", ws="1", address=uuid_old, focus=2, mapped=False), "minimized": True}
+    monkeypatch.setattr("do_it.linux.kwin.clients", lambda: [min_win])
+    a2 = Apps(dirs=[(d, False) for d in entries], spawn=lambda argv: (0, ""), wait_s=0.1, poll_s=0.01)
+    out2 = opened(a2, "chromium")
+    assert out2.error is None and raised == [uuid_old]
+
+    raised.clear()
+    out3 = focused(a2, "chromium")
+    assert out3.error is None and raised == [uuid_old]
+
