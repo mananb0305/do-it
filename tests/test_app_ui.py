@@ -133,7 +133,7 @@ class FakeApp:
 
 
 @needs_gtk
-@pytest.mark.parametrize("action", ["talk-start", "talk-stop", "toggle-panel", "stop", "confirm", "quit"])
+@pytest.mark.parametrize("action", ["talk-start", "talk-stop", "talk-toggle", "toggle-panel", "stop", "confirm", "quit"])
 def test_a_running_app_gets_the_action_and_the_message_is_flushed(action):
     app = FakeApp(remote=True)
     assert ui.forward(app, action) == 0
@@ -157,7 +157,7 @@ def test_stop_style_actions_do_not_start_the_app(action, capsys):
 
 
 @needs_gtk
-@pytest.mark.parametrize("action", ["talk-start", "toggle-panel", None])
+@pytest.mark.parametrize("action", ["talk-start", "talk-toggle", "toggle-panel", None])
 def test_start_style_actions_start_the_app_and_run_once_up(action):
     app = FakeApp(remote=False)
     assert ui.forward(app, action) == 0
@@ -167,6 +167,7 @@ def test_start_style_actions_start_the_app_and_run_once_up(action):
 def test_the_cli_takes_one_app_command_at_a_time():
     parser = build_parser()
     assert parser.parse_args(["app", "--talk-start"]).action == "talk-start"
+    assert parser.parse_args(["app", "--talk-toggle"]).action == "talk-toggle"
     assert parser.parse_args(["app", "--quit"]).action == "quit"
     assert parser.parse_args(["app", "--confirm"]).action == "confirm"
     assert parser.parse_args(["app"]).action is None
@@ -1767,6 +1768,7 @@ def test_claudes_conversation_survives_a_relaunch_and_a_stop_forgets_it(tmp_path
     from do_it.linux.app import brains
 
     claude = FakeClaude(tmp_path, monkeypatch)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     monkeypatch.setattr(brains, "load_config", lambda: Config(provider="fake", decider="fake"))
     monkeypatch.setattr("do_it.linux.desktop", lambda: "kde")  # warm() must not start a capture of this desktop
     first = ui.DoItApp(make_tray=None, path=tmp_path / "app.json")
@@ -1884,3 +1886,17 @@ def test_the_stop_button_interrupts_on_its_own_thread_before_anything_else(tmp_p
     backends.interrupt = lambda cause: seen.append((cause.interrupt, cause.source, threading.current_thread()))
     app.on_stop()
     assert seen == [(Interrupt.STOP, Source.STOP_BUTTON, threading.current_thread())]
+
+
+@needs_gtk
+def test_ui_main_loads_dotenv_outside_pytest(monkeypatch):
+    from do_it import cli
+
+    loaded = []
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setattr(cli, "_load_dotenv", lambda: loaded.append(True))
+    monkeypatch.setattr("do_it.linux.app.open_log", lambda: None)
+    monkeypatch.setattr(ui, "DoItApp", lambda: SimpleNamespace(warm_on_start=False, chimes=None))
+    monkeypatch.setattr(ui, "forward", lambda _app, _action: 0)
+    assert ui.main(None) == 0
+    assert loaded == [True]

@@ -204,3 +204,55 @@ def test_safety_desk_reads_kde_binds_and_falls_back_on_error(monkeypatch):
     fallback = desk.read(terminals=("org.kde.konsole",))
     assert fallback.asks_for({"cmd", "l"}).consequence is Consequence.SYSTEM
     assert not fallback.navigates({"cmd", "w"})
+
+
+def test_doctor_phone_row_reports_ok_or_optional_never_missing(monkeypatch):
+    monkeypatch.setattr(doctor.shutil, "which", lambda cmd: f"/usr/bin/{cmd}" if cmd in ("adb", "scrcpy", "wl-paste") else None)
+    assert doctor._phone_row() == ("Phone", "ok", "adb + scrcpy ready")
+
+    monkeypatch.setattr(doctor.shutil, "which", lambda cmd: f"/usr/bin/{cmd}" if cmd in ("adb", "scrcpy") else None)
+    name, status, detail = doctor._phone_row()
+    assert (name, status) == ("Phone", "ok") and "wl-paste" in detail
+    assert any("wl-paste" in n for n in doctor.notes([("Session", "wayland", "hyprland"), (name, status, detail)]))
+
+    monkeypatch.setattr(doctor.shutil, "which", lambda cmd: "/usr/bin/adb" if cmd == "adb" else None)
+    assert doctor._phone_row() == ("Phone", "optional", "scrcpy not installed (adb found)")
+
+    monkeypatch.setattr(doctor.shutil, "which", lambda cmd: None)
+    assert doctor._phone_row() == ("Phone", "optional", "adb/scrcpy not installed")
+    assert doctor.fix_for("Phone") is None
+
+
+def test_doctor_json_outputs_structured_diagnostics(monkeypatch, capsys):
+    from do_it import cli
+
+    monkeypatch.setattr(cli, "_perm_checks", lambda: [
+        ("Session", "wayland", "kde"),
+        ("Screen capture", "ok", "pipewire"),
+        ("Phone", "optional", "adb/scrcpy not installed"),
+    ])
+
+    async def fake_local(_cfg):
+        return [("ollama", "not running (http://127.0.0.1:11434/v1)")]
+
+    monkeypatch.setattr(cli, "_local_servers", fake_local)
+    monkeypatch.setattr(cli, "_port_open", lambda _h, _p: False)
+    monkeypatch.setattr("do_it.linux.session_type", lambda: "wayland")
+    monkeypatch.setattr("do_it.linux.desktop", lambda: "kde")
+    monkeypatch.setattr("do_it.capture.displays.list_displays", lambda: [
+        DisplayGeometry(1, 0, 0, 1920, 1080, 1.5, True),
+    ])
+    monkeypatch.setattr("do_it.capture.displays.cursor_position", lambda: (100.0, 200.0))
+
+    assert cli.main(["doctor", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert set(data) >= {
+        "version", "session", "desktop", "checks", "displays",
+        "keys", "local_servers", "configured", "brain_running", "notes", "fixes",
+    }
+    assert data["session"] == "wayland" and data["desktop"] == "kde"
+    assert data["checks"][0] == {"name": "Session", "status": "wayland", "detail": "kde"}
+    assert data["checks"][2] == {"name": "Phone", "status": "optional", "detail": "adb/scrcpy not installed"}
+    assert data["displays"][0]["width_pt"] == 1920
+    assert data["brain_running"] is False
+    assert isinstance(data["keys"], dict) and "openai" in data["keys"]

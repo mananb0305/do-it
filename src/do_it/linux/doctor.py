@@ -177,6 +177,21 @@ def _mic_row() -> tuple[str, str, str]:
         return ("Microphone", f"unknown ({type(exc).__name__})", "--voice")
 
 
+def _phone_row() -> tuple[str, str, str]:
+    adb = shutil.which("adb")
+    scrcpy = shutil.which("scrcpy")
+    if adb and scrcpy:
+        detail = "adb + scrcpy ready"
+        if not shutil.which("wl-paste"):
+            detail += " (wl-paste missing: transfer clipboard disabled)"
+        return ("Phone", "ok", detail)
+    if adb and not scrcpy:
+        return ("Phone", "optional", "scrcpy not installed (adb found)")
+    if scrcpy and not adb:
+        return ("Phone", "optional", "adb not installed (scrcpy found)")
+    return ("Phone", "optional", "adb/scrcpy not installed")
+
+
 def checks() -> list[tuple[str, str, str]]:
     kind = session_type()
     desk = desktop()
@@ -198,6 +213,10 @@ def checks() -> list[tuple[str, str, str]]:
     except Exception as exc:
         rows.append(("Chromium a11y", f"ERROR {exc}", ""))
     rows.append(_mic_row())
+    try:
+        rows.append(_phone_row())
+    except Exception as exc:
+        rows.append(("Phone", f"ERROR {exc}", ""))
     return rows
 
 
@@ -260,6 +279,7 @@ def notes(rows: list[tuple[str, str, str]]) -> list[str]:
     if by.get("Input control", ("", ""))[1].startswith("RemoteDesktop"):
         out.append("The first --live run on Wayland shows your desktop's screen-sharing and remote-control "
                    "dialog. Allow it once; the grant is remembered until you revoke it.")
+    wl_paste_noted = False
     if by.get("Session", ("", ""))[1] == "kde" or "KWin" in by.get("Window guard", ("", ""))[1]:
         if not shutil.which("kscreen-doctor"):
             out.append("kscreen-doctor is not installed, so KDE display layout detection falls back to XWayland. "
@@ -267,7 +287,11 @@ def notes(rows: list[tuple[str, str, str]]) -> list[str]:
         if not shutil.which("wl-paste"):
             out.append("wl-paste is not installed, so phone clipboard image transfer (transfer clipboard) will not "
                        "work. Install wl-clipboard (Arch: sudo pacman -S wl-clipboard).")
+            wl_paste_noted = True
         if by.get("Window guard", ("", ""))[0] == "MISSING":
             out.append("Plasma Global Shortcuts (System Settings -> Keyboard -> Shortcuts) and KWin window checks "
                        "require a running Plasma Wayland session.")
+    if not wl_paste_noted and by.get("Phone", ("", ""))[0] == "ok" and not shutil.which("wl-paste"):
+        out.append("wl-paste is not installed, so phone clipboard image transfer (transfer clipboard) will not "
+                   "work. Install wl-clipboard (Arch: sudo pacman -S wl-clipboard).")
     return out

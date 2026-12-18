@@ -57,7 +57,7 @@ log = logging.getLogger(__name__)
 SPEECH_POLL_MS = 100  # how often the app looks whether the voice is still playing: playback has no end event
 FACTS_MS = 100  # how often the island reads the session's live numbers while a request is open
 ACTIONS = ("talk-start", "talk-stop", "talk-toggle", "toggle-panel", "settings", "stop", "confirm", "quit")
-STARTERS = ("talk-start", "toggle-panel")  # actions that make sense when the app is not running yet
+STARTERS = ("talk-start", "talk-toggle", "toggle-panel")  # actions that make sense when the app is not running yet
 TAP_S = 0.3
 FOLLOW_S = 30.0  # words this soon after Do It answered are heard however they read: the user reads the answer first
 
@@ -1163,8 +1163,11 @@ def forward(app, action: str | None) -> int:
 
 
 def main(action: str | None = None) -> int:
+    from ...cli import _load_dotenv
     from . import open_log
 
+    if "PYTEST_CURRENT_TEST" not in os.environ:
+        _load_dotenv()
     open_log()
     app = DoItApp()
     app.warm_on_start = True

@@ -85,6 +85,8 @@ class OnboardingWindow(Adw.Window):
                             "listening in settings. Say something to see the bars move.")
 
     def _key(self) -> Gtk.Widget:
+        from .. import desktop
+
         caps = Gtk.Box(spacing=12, halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
         for word in ("Hold", "Tap"):
             cap = Gtk.Label(label=word)
@@ -96,12 +98,24 @@ class OnboardingWindow(Adw.Window):
         art.append(Gtk.Box(vexpand=True))
         art.append(caps)
         art.append(Gtk.Box(vexpand=True))
-        commands = text(f"{TALK_START}\n{TALK_STOP}", "ff-hint", selectable=True)
+        desk = desktop()
+        if desk == "kde":
+            hint = ("In KDE Plasma (System Settings → Keyboard → Shortcuts → Add New → Command), "
+                    "bind a key to run:")
+            cmds = f"{TALK_START}\n{TALK_STOP}\ndo-it app --talk-toggle"
+        elif desk == "hyprland":
+            hint = "In Hyprland (hyprland.lua or hyprland.conf), bind a key on press and release:"
+            cmds = f"{TALK_START}\n{TALK_STOP}"
+        else:
+            hint = ("Bind a key on press and release (Hyprland: hyprland.lua / hyprland.conf; "
+                    "KDE Plasma: System Settings → Keyboard → Shortcuts → Add New → Command):")
+            cmds = f"{TALK_START}\n{TALK_STOP}\ndo-it app --talk-toggle"
+        commands = text(cmds, "ff-hint", selectable=True)
         commands.set_focusable(False)
         extra = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         extra.append(text("Hold the key to talk until you let go. Tap it to mute or unmute when the mic is open.",
                           "ff-ob-body"))
-        extra.append(text("Bind a key to run, on press and on release:", "ff-hint"))
+        extra.append(text(hint, "ff-hint"))
         extra.append(commands)
         return self._screen(art, "Pick a key to talk", None, extra)
 

@@ -680,9 +680,10 @@ def test_the_request_stamp_says_whether_a_screen_went_with_it_and_what_the_wait_
 
 @pytest.mark.parametrize("desk, screen, warmed", [("hyprland", False, 1), ("kde", True, 1), ("kde", False, 0)])
 def test_warming_claude_starts_the_screen_capture_on_hyprland_or_when_always_listening_but_not_elsewhere(
-        claude, monkeypatch, desk, screen, warmed):
+        claude, monkeypatch, tmp_path, desk, screen, warmed):
     """Hyprland shows no share dialog, and an always-listening mic means a request is likely: the first request gets its
     screen. Elsewhere the first request starts the capture, because that may open a dialog."""
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     monkeypatch.setattr("do_it.linux.desktop", lambda: desk)
     host = StubHost()
     runner = ClaudeRunner(host, Events())
@@ -690,6 +691,30 @@ def test_warming_claude_starts_the_screen_capture_on_hyprland_or_when_always_lis
     wait_for(lambda: claude.runs(), "warm() never started claude")
     assert host.screens_warmed == warmed
     runner.close()
+
+
+@pytest.mark.parametrize("token_kind", ["remote_desktop", "screencast"])
+def test_warming_claude_on_wayland_with_saved_portal_token_warms_screen(claude, monkeypatch, tmp_path, token_kind):
+    from do_it.linux import portal
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setattr("do_it.linux.desktop", lambda: "kde")
+    monkeypatch.setattr("do_it.linux.session_type", lambda: "wayland")
+    portal._save_token(token_kind, "saved-token")
+    host = StubHost()
+    runner = ClaudeRunner(host, Events())
+    runner.warm(screen=False)
+    wait_for(lambda: claude.runs(), "warm() never started claude")
+    assert host.screens_warmed == 1
+    runner.close()
+
+    monkeypatch.setattr("do_it.linux.session_type", lambda: "x11")
+    host2 = StubHost()
+    runner2 = ClaudeRunner(host2, Events())
+    runner2.warm(screen=False)
+    wait_for(lambda: len(claude.runs()) == 2, "warm() never started claude")
+    assert host2.screens_warmed == 0
+    runner2.close()
 
 
 @linux_only

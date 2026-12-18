@@ -504,9 +504,10 @@ class ClaudeRunner:
         return None
 
     def warm(self, screen: bool = False) -> None:
-        """Have the process up before the first request. Quiet: a request says what is wrong. With `screen`, or on
-        Hyprland, which shows no share dialog, the screen capture starts now too."""
-        from .. import desktop
+        """Have the process up before the first request. Quiet: a request says what is wrong. With `screen`, on
+        Hyprland (which shows no share dialog), or on Wayland once a portal token is saved, the screen capture starts
+        now too."""
+        from .. import desktop, portal, session_type
 
         with self.lock:
             self.warmed = True
@@ -514,7 +515,10 @@ class ClaudeRunner:
                 self.spawn()
         with contextlib.suppress(RuntimeError):  # a closed host has nothing to warm
             self.host.warm_reviewer()
-            if screen or desktop() == "hyprland":
+            if screen or desktop() == "hyprland" or (
+                session_type() == "wayland"
+                and bool(portal._load_token("remote_desktop") or portal._load_token("screencast"))
+            ):
                 self.host.warm_screen()
 
     def start(self, task: str, started: float | None = None, quick: bool = True) -> None:

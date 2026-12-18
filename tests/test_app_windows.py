@@ -835,3 +835,30 @@ def test_broadway_the_first_run_is_three_skippable_screens_shown_once(broadway):
         "an example lands in the box, unsent, and the first run is remembered on disk"
     assert r["not again"] is True
     assert r["skipped"] == [True, True]
+
+
+ONBOARDING_DESKTOPS = APP + PREFIX + textwrap.dedent("""
+    from do_it import linux as do_it_linux
+    from do_it.linux.app.onboarding import OnboardingWindow
+
+    def go():
+        for desk in ("kde", "hyprland", ""):
+            do_it_linux.desktop = lambda d=desk: d
+            win = OnboardingWindow(app)
+            win.next.emit("clicked")
+            out[desk or "unknown"] = "\\n".join(texts(win.stack.get_child_by_name("1")))
+            win.destroy()
+
+    event_loop(go)
+""")
+
+
+@needs_gtk
+def test_broadway_onboarding_key_screen_matches_desktop(broadway):
+    r = once(broadway, ONBOARDING_DESKTOPS)
+    assert "System Settings → Keyboard → Shortcuts → Add New → Command" in r["kde"]
+    assert "do-it app --talk-start" in r["kde"] and "do-it app --talk-stop" in r["kde"]
+    assert "--talk-toggle" in r["kde"]
+    assert "hyprland.lua" in r["hyprland"] and "hyprland.conf" in r["hyprland"]
+    assert "do-it app --talk-start" in r["hyprland"] and "do-it app --talk-stop" in r["hyprland"]
+    assert "System Settings" in r["unknown"] and "hyprland.lua" in r["unknown"]

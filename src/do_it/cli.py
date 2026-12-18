@@ -153,49 +153,101 @@ def _port_open(host: str, port: int) -> bool:
 
 
 def cmd_doctor(args) -> int:
+    import json
+
+    from .linux import desktop, session_type
+    from .linux.doctor import notes as linux_notes
+
     cfg = _config_from_args(args)
-    print(f"do-it {__version__} doctor\n")
-    print("Desktop access:")
     perms = _perm_checks()
-    for name, status, why in perms:
-        print(f"  {name:<17} {status:<14} {why}")
+    displays: list[dict] = []
+    cursor_pos: tuple[float, float] | None = None
+    cursor_err: str | None = None
+    displays_err: str | None = None
     try:
         from .capture.displays import cursor_position, list_displays
 
-        print("\nDisplays:")
         for d in list_displays():
-            main = " main" if d.is_main else ""
-            print(f"  id {d.display_id}{main}: origin ({d.x:.0f},{d.y:.0f}) {d.width_pt:.0f}x{d.height_pt:.0f} pt @{d.scale:g}x")
+            displays.append({
+                "display_id": d.display_id,
+                "main": d.is_main,
+                "x": d.x,
+                "y": d.y,
+                "width_pt": d.width_pt,
+                "height_pt": d.height_pt,
+                "scale": d.scale,
+            })
         try:
-            cx, cy = cursor_position()
-            print(f"  cursor at ({cx:.0f},{cy:.0f})")
+            cursor_pos = cursor_position()
         except Exception as exc:
-            print(f"  cursor: unknown ({exc}); display 0 means the main display")
+            cursor_err = str(exc)
     except Exception as exc:
-        print(f"\nDisplays: error {exc}")
-    print("\nProvider keys (env var names only, values never printed):")
-    for vendor in ("openai", "anthropic", "gemini", "openrouter", "openai-compatible", "typesafe", "deepgram"):
-        src = cfg.api_key_source(vendor)
-        status = f"found in ${src}" if src else "missing (" + " | ".join(cfg.key_envs.get(vendor, [])) + ")"
-        print(f"  {vendor:<18} {status}")
-    print("\nLocal OpenAI-compatible servers:")
+        displays_err = str(exc)
+
+    vendors = ("openai", "anthropic", "gemini", "openrouter", "openai-compatible", "typesafe", "deepgram")
+    key_sources = {vendor: cfg.api_key_source(vendor) for vendor in vendors}
     local = asyncio.run(_local_servers(cfg))
-    for vendor, status in local:
-        print(f"  {vendor:<18} {status}")
-    print(f"\nConfigured: provider={cfg.provider} decider={cfg.decider} stt={cfg.stt}")
     brain_up = _port_open("127.0.0.1", 8765)
-    print("Brain on 127.0.0.1:8765: " + ("running" if brain_up else "not running (start one with: do-it serve)"))
+    pings: dict[str, str] = {}
     if args.ping:
-        print("\nPing (tiny text request, a fraction of a cent each):")
         specs = args.ping_spec or [s for v, s in DEFAULT_PING_MODELS.items() if cfg.api_key(v)]
         for spec in specs:
-            print(f"  {spec:<40} {asyncio.run(_ping(spec, cfg))}")
+            pings[spec] = asyncio.run(_ping(spec, cfg))
+
     keys = {v for v in KEY_ENV_FOR if cfg.api_key(v)}
     up = {v for v, s in local if s.startswith("reachable")}
     fixes = doctor_fixes(perms, keys, up, cfg)
-    from .linux.doctor import notes as linux_notes
-
     notes = doctor_notes(cfg) + linux_notes(perms)
+
+    if getattr(args, "json", False):
+        payload = {
+            "version": __version__,
+            "session": session_type(),
+            "desktop": desktop(),
+            "checks": [{"name": name, "status": status, "detail": why} for name, status, why in perms],
+            "displays": displays,
+            "keys": key_sources,
+            "local_servers": {vendor: status for vendor, status in local},
+            "configured": {"provider": cfg.provider, "decider": cfg.decider, "stt": cfg.stt},
+            "brain_running": brain_up,
+            "notes": notes,
+            "fixes": fixes,
+        }
+        if args.ping:
+            payload["ping"] = pings
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    print(f"do-it {__version__} doctor\n")
+    print("Desktop access:")
+    for name, status, why in perms:
+        print(f"  {name:<17} {status:<14} {why}")
+    if displays_err is not None:
+        print(f"\nDisplays: error {displays_err}")
+    else:
+        print("\nDisplays:")
+        for d in displays:
+            main = " main" if d["main"] else ""
+            print(f"  id {d['display_id']}{main}: origin ({d['x']:.0f},{d['y']:.0f}) "
+                  f"{d['width_pt']:.0f}x{d['height_pt']:.0f} pt @{d['scale']:g}x")
+        if cursor_pos is not None:
+            print(f"  cursor at ({cursor_pos[0]:.0f},{cursor_pos[1]:.0f})")
+        else:
+            print(f"  cursor: unknown ({cursor_err}); display 0 means the main display")
+    print("\nProvider keys (env var names only, values never printed):")
+    for vendor in vendors:
+        src = key_sources[vendor]
+        status = f"found in ${src}" if src else "missing (" + " | ".join(cfg.key_envs.get(vendor, [])) + ")"
+        print(f"  {vendor:<18} {status}")
+    print("\nLocal OpenAI-compatible servers:")
+    for vendor, status in local:
+        print(f"  {vendor:<18} {status}")
+    print(f"\nConfigured: provider={cfg.provider} decider={cfg.decider} stt={cfg.stt}")
+    print("Brain on 127.0.0.1:8765: " + ("running" if brain_up else "not running (start one with: do-it serve)"))
+    if args.ping:
+        print("\nPing (tiny text request, a fraction of a cent each):")
+        for spec, res in pings.items():
+            print(f"  {spec:<40} {res}")
     for note in notes:
         print(f"\nNote: {note}")
     if not fixes:
@@ -529,6 +581,7 @@ def build_parser() -> argparse.ArgumentParser:
     common(d)
     d.add_argument("--ping", action="store_true", help="send a tiny request to each provider with a key")
     d.add_argument("--ping-spec", action="append", help="provider spec to ping (repeatable)")
+    d.add_argument("--json", action="store_true", help="print diagnostics as JSON")
     d.set_defaults(func=cmd_doctor)
 
     rp = sub.add_parser("replay", help="print a recorded run (JSONL) with its timing table")
@@ -556,7 +609,7 @@ def build_parser() -> argparse.ArgumentParser:
     mcp.set_defaults(func=cmd_mcp)
     app = sub.add_parser("app", help="Linux desktop app: tray, overlay, push to talk (or send a command to the running one)")
     commands = app.add_mutually_exclusive_group()
-    for name in ("talk-start", "talk-stop", "toggle-panel", "stop", "confirm", "quit"):
+    for name in ("talk-start", "talk-stop", "talk-toggle", "toggle-panel", "stop", "confirm", "quit"):
         commands.add_argument(f"--{name}", dest="action", action="store_const", const=name,
                               help=f"tell the running app: {name}")
     app.set_defaults(func=cmd_app)
