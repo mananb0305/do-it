@@ -1048,14 +1048,29 @@ class Session:
                              "(add yourself to the input group, then log in again)")
         self.input = await asyncio.to_thread(make_live_backend)
         self.port.use(self.input, await asyncio.to_thread(make_guard, self.cfg.protected_apps, lambda: self.safeguard.rules))
-        from ..linux import desktop, hyprland
+        from ..linux import desktop, hyprland, kwin
 
-        self.windows = hyprland.window_at if desktop() == "hyprland" else None
-        if desktop() == "hyprland":
+        desk = desktop()
+        self.windows = None
+        self.stacked = None
+        self.cursor = None
+        wire_atspi = False
+        if desk == "hyprland":
+            self.windows = hyprland.window_at
             self.stacked = lambda: hyprland.stack(hyprland.ask("j/monitors"), hyprland.ask("j/clients"))
-        self.cursor = hyprland.cursor_at if desktop() == "hyprland" else None
-        if desktop() == "hyprland" and (path := hyprland.socket_path()):
-            self.port.hand = await asyncio.to_thread(self.lender, path)
+            self.cursor = hyprland.cursor_at
+            if path := hyprland.socket_path():
+                self.port.hand = await asyncio.to_thread(self.lender, path)
+                wire_atspi = True
+        elif desk == "kde" and await asyncio.to_thread(kwin.is_available):
+            from ..act.borrow import Borrow
+
+            self.windows = kwin.window_at
+            self.stacked = kwin.stack
+            self.cursor = kwin.cursor_at
+            self.port.hand = Borrow(kwin.cursor_at, lambda: self.monitor.moved_at if self.monitor else None)
+            wire_atspi = True
+        if wire_atspi:
             from ..linux import atspi
 
             await asyncio.to_thread(atspi.warm)
@@ -1097,22 +1112,28 @@ class Session:
         return self.island.ours(time.monotonic())
 
     def desk(self, keys):
-        """Hyprland's window list for a local session: the screen shows one workspace."""
+        """The compositor's window list for a local session: the screen shows one workspace."""
         if not (self.local and sys.platform.startswith("linux")):
             return {}
-        from ..linux import hyprland
+        from ..linux import desktop, hyprland, kwin
 
-        path = hyprland.socket_path()
-        return {"desk": hyprland.summary(path, keys=keys)} if path else {}
+        kind = desktop()
+        if kind == "hyprland":
+            path = hyprland.socket_path()
+            return {"desk": hyprland.summary(path, keys=keys)} if path else {}
+        if kind == "kde" and kwin.is_available():
+            return {"desk": kwin.summary(keys=keys)}
+        return {}
 
     @property
     def apps(self):
         """`open` and `focus`: the installed apps and the desk's windows, read when asked."""
         if self._apps is None:
+            from ..linux import desktop
             from ..linux.hyprland import Space
             from ..linux.launch import Apps
 
-            self.space = Space.here()
+            self.space = Space.here() if desktop() == "hyprland" else None
             self._apps = Apps(self.cfg.protected_apps, rules=lambda: self.safeguard.rules, space=self.space)
         return self._apps
 

@@ -483,3 +483,55 @@ def test_after_esc_twice_an_exact_command_is_refused_like_any_act(claude, deskto
         assert hand.posted == [] and claude.runs() == []
     finally:
         host.close()
+
+
+# ------------------------------------------------------------------ KDE Plasma (kglobalaccel + look)
+
+
+KDE_BINDS = [
+    {"modmask": 8, "key": "f4", "description": "Window Close", "component": "kwin",
+     "non_consuming": False, "mouse": False, "submap": ""},
+    {"modmask": 64, "key": "f11", "description": "Window Fullscreen", "component": "kwin",
+     "non_consuming": False, "mouse": False, "submap": ""},
+    {"modmask": 4, "key": "f3", "description": "Switch to Desktop 3", "component": "kwin",
+     "non_consuming": False, "mouse": False, "submap": ""},
+]
+
+
+def test_kde_kglobalaccel_binds_are_planned():
+    desk = Desk(active=FIREFOX, binds=tuple(KDE_BINDS))
+    assert lines(Command("workspace", "3"), desk) == ("press ctrl+f3",)
+    assert lines(Command("close_window"), desk) == ("press alt+f4",)
+    assert lines(Command("fullscreen"), desk) == ("press super+f11",)
+    assert lines(Command("workspace", "4"), desk) is None
+
+
+def test_fastpath_look_reads_kwin_on_kde(monkeypatch):
+    from types import SimpleNamespace
+
+    from do_it.capture.ring import FrameRing
+    from do_it.types import DisplayGeometry, Frame
+
+    ring = FrameRing(4)
+    ring.push(Frame(b"", 1280, 720, 1.0, display=DisplayGeometry(1, 0, 0, 1920, 1080, 1)), seq=1)
+    host = SimpleNamespace(session=SimpleNamespace(ring=ring, controls=None, numbered=(0.0, ())))
+
+    win = {"address": "{ea23b062-1234-5678-9abc-def012345678}", "class": "firefox", "at": [0, 30], "size": [960, 1050],
+           "mapped": True, "focusHistoryID": 0, "workspace": {"name": "1"}}
+    monkeypatch.setattr("do_it.linux.desktop", lambda: "kde")
+    monkeypatch.setattr("do_it.linux.kwin.keybinds", lambda: KDE_BINDS)
+    monkeypatch.setattr("do_it.linux.kwin.active_window", lambda: win)
+    monkeypatch.setattr("do_it.linux.kwin.cursor_at", lambda: (300.0, 600.0))
+    monkeypatch.setattr("do_it.linux.kwin.clients", lambda: [win])
+    monkeypatch.setattr("do_it.linux.launch.read_entries", lambda: list(APPS))
+
+    assert fastpath.look(host, Command("workspace", "3")).lines == ("press ctrl+f3",)
+    assert fastpath.look(host, Command("close_window")).lines == ("press alt+f4",)
+    assert fastpath.look(host, Command("fullscreen")).lines == ("press super+f11",)
+    assert fastpath.look(host, Command("scroll", "down")).lines == ("scroll 200 400 0 240",)
+    assert fastpath.look(host, Command("focus", "firefox")).lines == ('focus "firefox"',)
+    assert fastpath.look(host, Command("open", "firefox")).lines == ('open "org.mozilla.firefox"',)
+    assert fastpath.look(host, Command("url", "https://example.com")).lines == ('open "https://example.com"',)
+
+    monkeypatch.setattr("do_it.linux.desktop", lambda: "")
+    assert fastpath.look(host, Command("close_window")) is None

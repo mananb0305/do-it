@@ -184,7 +184,8 @@ def test_what_the_user_said_is_never_run_only_a_matched_entrys_exec(entries):
 # ---------------------------------------------------------------------------------------------------- launching
 
 
-def test_a_failed_gtk_launch_falls_back_to_the_entrys_own_exec_with_its_field_codes_stripped(entries):
+def test_a_failed_gtk_launch_falls_back_to_the_entrys_own_exec_with_its_field_codes_stripped(entries, monkeypatch):
+    monkeypatch.setattr("do_it.linux.desktop", lambda: "hyprland")
     desk = Desk(spawn_fails=True)
     out = opened(apps(entries, desk), "firefox")
     assert out.error is None
@@ -192,13 +193,15 @@ def test_a_failed_gtk_launch_falls_back_to_the_entrys_own_exec_with_its_field_co
                                '--arch=x86_64 --command=firefox --file-forwarding org.mozilla.firefox")']
 
 
-def test_a_plain_exec_loses_its_percent_codes_and_keeps_its_arguments(entries):
+def test_a_plain_exec_loses_its_percent_codes_and_keeps_its_arguments(entries, monkeypatch):
+    monkeypatch.setattr("do_it.linux.desktop", lambda: "hyprland")
     desk = Desk(spawn_fails=True)
     opened(apps(entries, desk), "kate")
     assert desk.spawned[1] == ["hyprctl", "dispatch", 'hl.dsp.exec_cmd("kate -b")']
 
 
-def test_quotes_and_backslashes_in_an_exec_line_reach_hyprland_as_one_lua_string(entries):
+def test_quotes_and_backslashes_in_an_exec_line_reach_hyprland_as_one_lua_string(entries, monkeypatch):
+    monkeypatch.setattr("do_it.linux.desktop", lambda: "hyprland")
     (entries[1] / "quoted.desktop").write_text("[Desktop Entry]\nType=Application\nName=Quoted\n"
                                                r"""Exec=quoted --say 'a "b" c\d' %U""" "\n")
     desk = Desk(spawn_fails=True)
@@ -206,7 +209,8 @@ def test_quotes_and_backslashes_in_an_exec_line_reach_hyprland_as_one_lua_string
     assert desk.spawned[1] == ["hyprctl", "dispatch", r"""hl.dsp.exec_cmd("quoted --say 'a \"b\" c\\d'")"""]
 
 
-def test_when_both_launchers_fail_the_answer_is_an_error(entries):
+def test_when_both_launchers_fail_the_answer_is_an_error(entries, monkeypatch):
+    monkeypatch.setattr("do_it.linux.desktop", lambda: "hyprland")
     desk = Desk()
     desk.spawn = lambda argv: (desk.spawned.append(argv), (1, "boom"))[1]
     out = opened(apps(entries, desk), "kwrite")
@@ -348,3 +352,76 @@ def test_without_hyprland_focus_says_it_cannot_and_open_still_starts_the_app(ent
     assert "Hyprland" in focused(apps(entries, desk), "kwrite").error and desk.dispatched == []
     out = opened(apps(entries, desk), "kwrite")
     assert out.error is None and desk.spawned == [["gtk-launch", "org.kde.kwrite"]] and "cannot see" in out.note
+
+
+# ---------------------------------------------------------------------------------------------------- KDE Plasma
+
+
+def test_kde_launch_fallback_uses_kstart_then_start(entries, monkeypatch):
+    monkeypatch.setattr("do_it.linux.desktop", lambda: "kde")
+    monkeypatch.setattr("do_it.linux.launch.shutil.which", lambda name: "/usr/bin/kstart" if name == "kstart" else None)
+    desk = Desk(spawn_fails=True)
+    out = opened(apps(entries, desk, wait_s=0.05), "kate")
+    assert out.error is None
+    assert desk.spawned == [["gtk-launch", "org.kde.kate"], ["/usr/bin/kstart", "--", "kate", "-b"]]
+
+    monkeypatch.setattr("do_it.linux.launch.shutil.which", lambda _name: None)
+    started = []
+    a = Apps(dirs=[(d, False) for d in entries], clients=desk.list_clients, monitors=desk.monitors,
+             active=desk.active, spawn=lambda argv: (1, "no gtk-launch"),
+             start=lambda argv: started.append(argv) or (0, ""), wait_s=0.05, poll_s=0.01)
+    assert opened(a, "kate").error is None
+    assert started == [["kate", "-b"]]
+
+
+def test_kde_focus_raises_uuid_window_via_kwin_focus_window(entries, monkeypatch):
+    uuid = "{ea23b062-1234-5678-9abc-def012345678}"
+    monkeypatch.setattr("do_it.linux.desktop", lambda: "kde")
+    monkeypatch.setattr("do_it.linux.kwin.clients", lambda: [window("org.kde.kwrite", "notes.txt", ws="1", address=uuid, focus=1)])
+    monkeypatch.setattr("do_it.linux.kwin.monitors", lambda: [{"activeWorkspace": {"name": "1"}}])
+    monkeypatch.setattr("do_it.linux.kwin.active_window", lambda: None)
+    raised = []
+    monkeypatch.setattr("do_it.linux.kwin.focus_window", lambda addr: raised.append(addr) or True)
+    a = Apps(dirs=[(d, False) for d in entries], wait_s=0.1, poll_s=0.01)
+    out = focused(a, "kwrite")
+    assert out.error is None and "raised" in out.note
+    assert raised == [uuid]
+
+
+def test_kde_open_url_accepts_uuid_window_and_raises_via_kwin(entries, monkeypatch):
+    uuid = "{11223344-5566-7788-99aa-bbccddeeff00}"
+    monkeypatch.setattr("do_it.linux.desktop", lambda: "kde")
+    monkeypatch.setattr("do_it.linux.kwin.clients", lambda: [window("chromium", "New Tab", ws="1", address=uuid, focus=2)])
+    raised, started = [], []
+    monkeypatch.setattr("do_it.linux.kwin.focus_window", lambda addr: raised.append(addr) or True)
+    a = Apps(dirs=[(d, False) for d in entries], start=lambda argv: started.append(argv) or (0, ""))
+    out = asyncio.run(a.open_url("https://example.com"))
+    assert out.error is None and started == [["chromium", "https://example.com"]]
+    assert raised == [uuid]
+
+
+def test_kde_error_messages_name_kde_kwin_and_appeared_handles_weird_stable_ids(entries, monkeypatch):
+    monkeypatch.setattr("do_it.linux.desktop", lambda: "kde")
+    monkeypatch.setattr("do_it.linux.kwin.clients", lambda: (_ for _ in ()).throw(RuntimeError("kwin down")))
+    a = Apps(dirs=[(d, False) for d in entries])
+    assert "KDE KWin" in focused(a, "kwrite").error
+    assert "KDE KWin" in asyncio.run(a.open_url("https://example.com")).error
+
+    uuid = "{ea23b062-1234-5678-9abc-def012345678}"
+    monkeypatch.setattr("do_it.linux.kwin.clients", lambda: [window("org.kde.kwrite", "notes", address=uuid, focus=1)])
+    monkeypatch.setattr("do_it.linux.kwin.monitors", lambda: [{"activeWorkspace": {"name": "1"}}])
+    monkeypatch.setattr("do_it.linux.kwin.active_window", lambda: None)
+    monkeypatch.setattr("do_it.linux.kwin.focus_window", lambda _addr: False)
+    assert "KDE KWin would not raise" in focused(a, "kwrite").error
+
+    desk = Desk(appears=(0.05, window("kwrite", "New", address=uuid, stable="not-hex")))
+    assert "New" in opened(apps(entries, desk, wait_s=0.3), "kwrite").note
+
+
+def test_known_apps_uses_kwin_clients_on_kde(entries, monkeypatch):
+    from do_it.linux.launch import known_apps
+
+    monkeypatch.setattr("do_it.linux.desktop", lambda: "kde")
+    monkeypatch.setattr("do_it.linux.kwin.clients", lambda: [{"class": "org.kde.dolphin"}])
+    known = known_apps([(d, False) for d in entries])
+    assert any("dolphin" in k.names for k in known)

@@ -255,12 +255,20 @@ def pick_window(windows: list[tuple[str, tuple]], client: dict, n_clients: int) 
 
 
 def _desk() -> tuple[list[dict], list[dict]]:
-    from . import hyprland
+    from . import desktop, hyprland, kwin
 
+    if desktop() == "kde":
+        return kwin.monitors(), kwin.clients()
     path = hyprland.socket_path()
     if path is None:
         raise RuntimeError("Hyprland is not running")
     return hyprland.ask("j/monitors", path), hyprland.ask("j/clients", path)
+
+
+def _stack(monitors: list[dict], clients: list[dict]) -> list[dict]:
+    from . import desktop, hyprland, kwin
+
+    return kwin.stack(monitors, clients) if desktop() == "kde" else hyprland.stack(monitors, clients)
 
 
 _pids: dict[str, int] = {}  # a11y bus name -> pid; bus names are never reused
@@ -302,10 +310,8 @@ def _find(x: float, y: float, deadline: float, protected: set[str]):
     def prop(ref, iface, name):
         return m(ref, PROPS, "Get", "ss", (iface, name))[0][1]
 
-    from .hyprland import stack
-
     monitors, clients = _desk()
-    client = next((c for c in reversed(stack(monitors, clients)) if inside((*c["at"], *c["size"]), x, y, 0)), None)
+    client = next((c for c in reversed(_stack(monitors, clients)) if inside((*c["at"], *c["size"]), x, y, 0)), None)
     if client is None or client.get("focusHistoryID") != 0:
         return None  # a pointer click would also bring the window forward and give it the keyboard
     if _refused(client, protected):
@@ -810,10 +816,8 @@ def button_name(x: float, y: float, timeout_s: float = TIMEOUT) -> str:
         return ""
     try:
         m, prop = _budget(start + timeout_s)
-        from .hyprland import stack
-
         monitors, clients = _desk()
-        client = next((c for c in reversed(stack(monitors, clients)) if inside((*c["at"], *c["size"]), x, y, 0)), None)
+        client = next((c for c in reversed(_stack(monitors, clients)) if inside((*c["at"], *c["size"]), x, y, 0)), None)
         app = _app_of(m, client.get("pid")) if client is not None else None
         found = _at_point(m, prop, app, client, clients, x, y) if app is not None else None
         if found is None:

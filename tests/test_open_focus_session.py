@@ -124,3 +124,72 @@ def test_the_mirror_strip_on_do_its_workspace_goes_when_the_session_ends():
             assert hypr.strip is not None
     run(go)
     assert hypr.strip is None
+
+
+def test_session_wires_kwin_and_atspi_on_kde(monkeypatch):
+    from types import SimpleNamespace
+
+    from do_it.act.borrow import Borrow
+    from do_it.config import Config
+    from do_it.linux import atspi, kwin
+    from do_it.server.session import Session
+
+    monkeypatch.setattr("do_it.linux.desktop", lambda: "kde")
+    monkeypatch.setattr(kwin, "is_available", lambda: True)
+    monkeypatch.setattr(kwin, "summary", lambda keys=True: {
+        "on_screen": "workspace 1",
+        "windows": ['kwrite "notes" on 1 (focused, on screen)'],
+        **({"keys": ["alt+f4: Close Window"]} if keys else {}),
+    })
+    monkeypatch.setattr("do_it.linux.inject.make_guard", lambda *a: object())
+    monkeypatch.setattr("do_it.linux.inject.make_live_backend", lambda: SimpleNamespace(sync=None))
+    monkeypatch.setattr(atspi, "warm", lambda: None)
+
+    s = Session(Config(provider="fake", decider="fake"), drive=True)
+    try:
+        s.watch = lambda: None
+        asyncio.run(s.start_drive())
+        assert s.windows is kwin.window_at
+        assert s.stacked is kwin.stack
+        assert s.cursor is kwin.cursor_at
+        assert isinstance(s.port.hand, Borrow) and s.port.hand.where is kwin.cursor_at
+        assert s.press_at is atspi.press_at and s.atspi is atspi and s.controls is atspi.scan
+        assert s.desk(keys=True) == {
+            "desk": {
+                "on_screen": "workspace 1",
+                "windows": ['kwrite "notes" on 1 (focused, on screen)'],
+                "keys": ["alt+f4: Close Window"],
+            }
+        }
+        assert s.desk(keys=False) == {
+            "desk": {
+                "on_screen": "workspace 1",
+                "windows": ['kwrite "notes" on 1 (focused, on screen)'],
+            }
+        }
+        assert s.apps.space is None and s.space is None
+    finally:
+        s.tasks.close()
+
+
+def test_session_leaves_kde_unwired_when_kwin_unavailable(monkeypatch):
+    from types import SimpleNamespace
+
+    from do_it.config import Config
+    from do_it.linux import kwin
+    from do_it.server.session import Session
+
+    monkeypatch.setattr("do_it.linux.desktop", lambda: "kde")
+    monkeypatch.setattr(kwin, "is_available", lambda: False)
+    monkeypatch.setattr("do_it.linux.inject.make_guard", lambda *a: object())
+    monkeypatch.setattr("do_it.linux.inject.make_live_backend", lambda: SimpleNamespace(sync=None))
+
+    s = Session(Config(provider="fake", decider="fake"), drive=True)
+    try:
+        s.watch = lambda: None
+        asyncio.run(s.start_drive())
+        assert s.windows is None and s.stacked is None and s.cursor is None
+        assert s.press_at is None and s.atspi is None and s.controls is None
+        assert s.desk(keys=True) == {}
+    finally:
+        s.tasks.close()

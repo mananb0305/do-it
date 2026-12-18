@@ -361,13 +361,13 @@ def plan(cmd: Command, desk: Desk, mapping: Mapping | None) -> Plan | None:
                 return None
             return Plan((f"press {cmd.value}",), cmd.done or f"Pressed {cmd.value}")
         case "workspace":
-            keys = bind(desk.binds, re.compile(rf"workspace {cmd.value}"))
+            keys = bind(desk.binds, re.compile(rf"(?:switch to desktop |workspace ){cmd.value}"))
             return Plan((f"press {keys}",), f"On workspace {cmd.value}") if keys else None
         case "close_window":
-            keys = bind(desk.binds, re.compile(r"close (?:the )?(?:active |focused )?window"))
+            keys = bind(desk.binds, re.compile(r"(?:close (?:the )?(?:active |focused )?window|window close)"))
             return Plan((f"press {keys}",), "Closed the window") if keys else None
         case "fullscreen":
-            keys = bind(desk.binds, re.compile(r"(?:toggle )?full ?screen"))
+            keys = bind(desk.binds, re.compile(r"(?:(?:toggle )?full ?screen|window full ?screen)"))
             return Plan((f"press {keys}",), "Toggled fullscreen") if keys else None
         case "url":
             from ..launch import browser_window
@@ -426,24 +426,35 @@ def clicks(cmd: Command, scan, numbered: tuple = ()) -> Plan | None:
 
 
 def look(host, cmd: Command) -> Plan | None:
-    """`plan` with this desk read now over Hyprland's IPC (well under a millisecond a request; the app list takes
-    longer and is read only for open and focus). None off Hyprland."""
+    """`plan` with this desk read now over Hyprland's IPC or KDE KWin (the app list takes longer and is read only
+    for open and focus). None on unsupported desktops."""
     if cmd.on == "phone":
         phone = host.session.phone
         frame = phone.look().frame if cmd.kind == "scroll" else None
         return phone_plan(cmd, (frame.width, frame.height) if frame else None, phone.apps)
-    from .. import hyprland
+    from .. import desktop, hyprland, kwin
     from ..launch import read_entries
 
-    path = hyprland.socket_path()
-    if path is None:
-        return None
-    ask = lambda c: hyprland.ask(c, path)  # noqa: E731
     keys = cmd.kind in ("workspace", "close_window", "fullscreen")
     apps = cmd.kind in ("open", "focus")
-    desk = Desk(binds=tuple(ask("j/binds")) if keys else (), active=ask("j/activewindow") or None,
-                cursor=hyprland.cursor_at(path) if cmd.kind == "scroll" else None,
-                clients=tuple(ask("j/clients")) if cmd.kind in ("focus", "url") else (),
+    desk_kind = desktop()
+    if desk_kind == "hyprland":
+        path = hyprland.socket_path()
+        if path is None:
+            return None
+        ask = lambda c: hyprland.ask(c, path)  # noqa: E731
+        binds = tuple(ask("j/binds")) if keys else ()
+        active = ask("j/activewindow") or None
+        cursor = hyprland.cursor_at(path) if cmd.kind == "scroll" else None
+        clients = tuple(ask("j/clients")) if cmd.kind in ("focus", "url") else ()
+    elif desk_kind == "kde":
+        binds = tuple(kwin.keybinds()) if keys else ()
+        active = kwin.active_window() or None
+        cursor = kwin.cursor_at() if cmd.kind == "scroll" else None
+        clients = tuple(kwin.clients()) if cmd.kind in ("focus", "url") else ()
+    else:
+        return None
+    desk = Desk(binds=binds, active=active, cursor=cursor, clients=clients,
                 entries=tuple(read_entries()) if apps else (),
                 controls=scan(host) if cmd.kind == "labels" else None,
                 numbered=badges(host) if cmd.kind == "labels" else ())

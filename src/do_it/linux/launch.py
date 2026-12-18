@@ -35,7 +35,7 @@ TERMINALS = frozenset({
 })
 WRAPPERS = frozenset({"env", "flatpak", "snap", "sh", "bash", "zsh", "sudo", "nohup", "setsid"})
 FIELD_CODE = re.compile(r"%[fFuUdDnNickvm]")
-ADDRESS = re.compile(r"0x[0-9a-fA-F]+")
+ADDRESS = re.compile(r"0x[0-9a-fA-F]+|\{[0-9a-fA-F][0-9a-fA-F-]{7,}\}|[0-9a-fA-F][0-9a-fA-F-]{7,}")
 FUZZY = 0.7
 GRACE_S = 0.6  # a new window of some other class is taken for the app's only after it has stood this long
 ENTRY_KEYS = frozenset({"Type", "Name", "GenericName", "Exec", "TryExec", "Terminal", "StartupWMClass", "NoDisplay",
@@ -234,9 +234,57 @@ def _hypr(command: str):
     return hyprland.ask(command)
 
 
+def _desk_name() -> str:
+    from . import desktop
+
+    return {"kde": "KDE KWin", "hyprland": "Hyprland"}.get(desktop(), "this desktop")
+
+
+def _default_clients() -> list[dict]:
+    from . import desktop, kwin
+
+    return kwin.clients() if desktop() == "kde" else _hypr("j/clients")
+
+
+def _default_monitors() -> list[dict]:
+    from . import desktop, kwin
+
+    return kwin.monitors() if desktop() == "kde" else _hypr("j/monitors")
+
+
+def _default_active() -> dict:
+    from . import desktop, kwin
+
+    return (kwin.active_window() or {}) if desktop() == "kde" else (_hypr("j/activewindow") or {})
+
+
+def _stable_id(client: dict) -> int:
+    raw = str(client.get("stableId") or "0").strip()
+    try:
+        return int(raw, 16)
+    except ValueError:
+        try:
+            return int(raw)
+        except ValueError:
+            return 0
+
+
 def raise_argv(address: str) -> list[str]:
     """Raise a window: Hyprland 0.57 takes a dispatch only as Lua."""
     return ["hyprctl", "dispatch", f'hl.dsp.focus({{ window = "address:{address}" }})']
+
+
+def raise_window(address: str) -> tuple[int, str]:
+    """Raise a window on the current desktop (KWin on KDE, hyprctl on Hyprland)."""
+    from . import desktop, kwin
+
+    if desktop() == "kde":
+        try:
+            ok = kwin.focus_window(address)
+        except Exception as exc:
+            return 1, str(exc)
+        return (0, "ok") if ok else (1, "window not found")
+    return _run(raise_argv(address))
 
 
 def describe(c: dict, shown: set[str], newest: str = "") -> str:
@@ -260,12 +308,19 @@ class Apps:
         self.protected = {p.lower() for p in protected}
         self.rules = rules  # () -> the user's own rules now: what they cover is never opened or raised
         self.dirs = dirs
-        self.clients = clients or (lambda: _hypr("j/clients"))
-        self.monitors = monitors or (lambda: _hypr("j/monitors"))
-        self.active = active or (lambda: _hypr("j/activewindow"))
+        self.clients = clients or _default_clients
+        self.monitors = monitors or _default_monitors
+        self.active = active or _default_active
         self.spawn, self.dispatch, self.start = spawn, dispatch, start
         self.wait_s, self.poll_s = wait_s, poll_s
         self.space = space
+
+    def _raise(self, address: str) -> tuple[int, str]:
+        from . import desktop
+
+        if desktop() == "kde" and self.dispatch is _run:
+            return raise_window(address)
+        return self.dispatch(raise_argv(address))
 
     async def _in_space(self, step, *args) -> int | None:
         """A step of Do It's workspace; one Hyprland refuses is logged, and the window stays where it opens."""
@@ -332,17 +387,17 @@ class Apps:
             clients = await asyncio.to_thread(self.clients)
         except Exception:
             clients = []
-        if beside := self.protected_beside(c, clients):
+        if self.space and (beside := self.protected_beside(c, clients)):
             ws = await self._in_space(self.space.bring, c["address"])
             if ws is not None:
                 return Outcome(note=f"started {matched}; it raised the window it had open, {where}, which was moved to "
                                     f"workspace {ws}, {APP_NAME}'s own, away from {beside} (a protected app)")
         try:
-            front = (await asyncio.to_thread(self.active)).get("address") == c["address"]
+            front = (await asyncio.to_thread(self.active) or {}).get("address") == c["address"]
         except Exception:
             front = False
         if not front:
-            await asyncio.to_thread(self.dispatch, raise_argv(c["address"]))
+            await asyncio.to_thread(self._raise, c["address"])
         return Outcome(note=f"started {matched}; it raised the window it had open and the view went there: {where}")
 
     async def launch(self, e: Entry) -> str:
@@ -354,9 +409,23 @@ class Apps:
         line = exec_line(e)
         if line is None:
             return said or f"{argv[0]} failed"
-        from .hyprland import lua_string
+        from . import desktop
 
-        code, said2 = await asyncio.to_thread(self.spawn, ["hyprctl", "dispatch", f"hl.dsp.exec_cmd({lua_string(line)})"])
+        kind = desktop()
+        if kind == "hyprland":
+            from .hyprland import lua_string
+
+            code, said2 = await asyncio.to_thread(
+                self.spawn, ["hyprctl", "dispatch", f"hl.dsp.exec_cmd({lua_string(line)})"]
+            )
+            return "" if code == 0 else (said2 or said or "the launcher failed")
+        cmd = shlex.split(line)
+        if kind == "kde" and self.start is _start and (kstart := shutil.which("kstart") or shutil.which("kstart5")):
+            code, said2 = await asyncio.to_thread(self.spawn, [kstart, "--", *cmd])
+            if code == 0:
+                return ""
+            said = said2 or said
+        code, said2 = await asyncio.to_thread(self.start, cmd)
         return "" if code == 0 else (said2 or said or "the launcher failed")
 
     async def appeared(self, e: Entry, before: set[str], alive: Callable[[], bool],
@@ -374,7 +443,7 @@ class Apps:
                 return None
             new = [c for c in clients if c.get("mapped", True) and c.get("address") not in before
                    and not c.get("class", "").startswith("do-it-")]
-            new.sort(key=lambda c: int(c.get("stableId", "0") or "0", 16))
+            new.sort(key=_stable_id)
             ours = [c for c in new if c.get("class", "").lower() in e.classes]
             if ours:
                 return ours[-1], shown
@@ -385,7 +454,7 @@ class Apps:
             old = [c for c in clients if c.get("address") in had and c.get("mapped", True)]
             if old:
                 try:
-                    front = (await asyncio.to_thread(self.active)).get("address")
+                    front = (await asyncio.to_thread(self.active) or {}).get("address")
                 except Exception:
                     front = None
                 if raised := next((c for c in old if c["address"] == front), None):
@@ -405,7 +474,7 @@ class Apps:
         try:
             clients = await asyncio.to_thread(self.clients)
         except Exception as exc:
-            return Outcome(f"opening a page needs Hyprland, which cannot be read here ({exc})")
+            return Outcome(f"opening a page needs {_desk_name()}, which cannot be read here ({exc})")
         win = browser_window(clients)
         if win is None:
             return Outcome('no browser window is open: open one first (open "firefox" or open "chromium")')
@@ -429,7 +498,7 @@ class Apps:
         if code != 0:
             return Outcome(f"{mine[0].label()} would not open the page: {said or f'exit code {code}'}")
         if win.get("focusHistoryID") != 0 and ADDRESS.fullmatch(win.get("address", "")):
-            await asyncio.to_thread(self.dispatch, raise_argv(win["address"]))
+            await asyncio.to_thread(self._raise, win["address"])
         return Outcome(note=f"opened {url} in a new tab of {where}")
 
     async def page_in_space(self, url: str, win: dict, e: Entry, clients: list[dict], alive: Callable[[], bool]) -> Outcome:
@@ -441,7 +510,7 @@ class Apps:
         await self._in_space(self.space.show)
         if own is not None:
             if own.get("focusHistoryID") != 0:
-                await asyncio.to_thread(self.dispatch, raise_argv(own["address"]))
+                await asyncio.to_thread(self._raise, own["address"])
             code, said = await asyncio.to_thread(self.start, page_argv(e, kind, url))
             if code != 0:
                 return Outcome(f"{e.label()} would not open the page: {said or f'exit code {code}'}")
@@ -461,7 +530,7 @@ class Apps:
         try:
             clients, monitors = await asyncio.to_thread(lambda: (self.clients(), self.monitors()))
         except Exception as exc:
-            return Outcome(f"focus needs Hyprland, which cannot be read here ({exc})")
+            return Outcome(f"focus needs {_desk_name()}, which cannot be read here ({exc})")
         windows = [c for c in clients if c.get("mapped", True) and not c.get("class", "").startswith("do-it-")]
         entries = await asyncio.to_thread(read_entries, self.dirs)
         hits = self.windows_named(windows, entries, said)
@@ -481,22 +550,23 @@ class Apps:
         if not live:
             return Outcome(note=f"dry run: would raise {where}{also}")
         try:
-            already = (await asyncio.to_thread(self.active)).get("address") == top["address"]
+            already = (await asyncio.to_thread(self.active) or {}).get("address") == top["address"]
         except Exception:
             already = False
         if already:
             return Outcome(note=f"{where} is already in front")
-        from .hyprland import focused_monitor
+        if self.space:
+            from .hyprland import focused_monitor
 
-        shown_here = focused_monitor(monitors)["activeWorkspace"]["name"] if monitors else None
-        if self.space and top["workspace"]["name"] == shown_here and (beside := self.protected_beside(top, clients)):
-            ws = await self._in_space(self.space.bring, top["address"])
-            if ws is not None:
-                return Outcome(note=f"moved {where} to workspace {ws}, {APP_NAME}'s own, away from {beside} (a protected app),"
-                                    f" and raised it{also}")
-        code, said_back = await asyncio.to_thread(self.dispatch, raise_argv(top["address"]))
+            shown_here = focused_monitor(monitors)["activeWorkspace"]["name"] if monitors else None
+            if top["workspace"]["name"] == shown_here and (beside := self.protected_beside(top, clients)):
+                ws = await self._in_space(self.space.bring, top["address"])
+                if ws is not None:
+                    return Outcome(note=f"moved {where} to workspace {ws}, {APP_NAME}'s own, away from {beside} (a protected app),"
+                                        f" and raised it{also}")
+        code, said_back = await asyncio.to_thread(self._raise, top["address"])
         if code != 0 or said_back.strip().lower() not in ("", "ok"):
-            return Outcome(f"Hyprland would not raise {where}: {said_back or 'no answer'}")
+            return Outcome(f"{_desk_name()} would not raise {where}: {said_back or 'no answer'}")
         return Outcome(note=f"raised {where}{also}")
 
     def protected_beside(self, top: dict, clients: list[dict]) -> str:
@@ -542,7 +612,7 @@ def known_apps(dirs=APP_DIRS, clients: Callable[[], list[dict]] | None = None) -
     known = [Known(e.name, frozenset({tight(n) for n in (e.name, e.id, e.short, e.wm_class, *e.classes)
                                        if not GENERIC.fullmatch(n)} - {""})) for e in entries]
     try:
-        windows = (clients or (lambda: _hypr("j/clients")))()
+        windows = (clients or _default_clients)()
     except Exception:
         windows = []
     seen = {n for k in known for n in k.names}

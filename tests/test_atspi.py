@@ -204,6 +204,7 @@ def client(**kw):
 @pytest.fixture
 def bus(monkeypatch):
     fake = FakeBus()
+    monkeypatch.setattr("do_it.linux.desktop", lambda: "hyprland")
     monkeypatch.setattr(atspi, "_m", fake.m)
     monkeypatch.setattr(atspi, "_many", fake.many)
     monkeypatch.setattr(atspi, "_pids", {})
@@ -369,3 +370,28 @@ def test_a_busy_lock_falls_back(bus):
         assert atspi.press_at(*g(200, 103), timeout_s=0.01) is None
     finally:
         atspi._lock.release()
+
+
+def test_desk_and_stack_use_kwin_on_kde(monkeypatch):
+    monkeypatch.setattr("do_it.linux.desktop", lambda: "kde")
+    mons = [{"name": "eDP-1", "activeWorkspace": {"id": 1, "name": "1"}}]
+    low = client(pid=10, address="{11111111-1111-1111-1111-111111111111}", focusHistoryID=0, keepAbove=False)
+    high = client(pid=20, address="{22222222-2222-2222-2222-222222222222}", focusHistoryID=1, keepAbove=True)
+    monkeypatch.setattr("do_it.linux.kwin.monitors", lambda: mons)
+    monkeypatch.setattr("do_it.linux.kwin.clients", lambda: [low, high])
+    assert atspi._desk() == (mons, [low, high])
+    assert atspi._stack(mons, [high, low]) == [low, high]
+
+
+def test_press_at_and_button_name_work_on_kde(bus, monkeypatch):
+    monkeypatch.setattr("do_it.linux.desktop", lambda: "kde")
+    editor(bus)
+    kde_win = client(address="{ea23b062-1234-5678-9abc-def012345678}", focusHistoryID=0, keepAbove=False)
+    bus.desk = (bus.desk[0], [kde_win])
+    assert atspi.press_at(*g(200, 103)).name == "Save"
+    assert atspi.button_name(*g(200, 103)) == "Save"
+
+    above = client(pid=99, address="{99999999-9999-9999-9999-999999999999}", title="Dialog",
+                   at=[500, 300], size=[200, 200], focusHistoryID=1, keepAbove=True)
+    bus.desk = (bus.desk[0], [kde_win, above])
+    assert atspi.press_at(*g(250, 103)) is None
