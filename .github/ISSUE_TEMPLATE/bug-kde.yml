@@ -1,0 +1,89 @@
+name: Bug report (KDE Plasma)
+description: Report a bug on KDE Plasma (Wayland or X11)
+title: "[KDE]: "
+labels: ["bug", "kde"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue on KDE Plasma. Run `do-it doctor` first—it reports session type, KWin scripting, RemoteDesktop/ScreenCast portals, and missing packages.
+        **Never paste API keys, `.env` contents, or unredacted personal logs.**
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What you said or typed, and what happened
+      description: Describe the voice/text request, what Do It did, and what you expected instead.
+      placeholder: |
+        Said: "open Firefox and search..."
+        Actual: ...
+        Expected: ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Start `do-it app` on KDE Plasma 6 Wayland
+        2. ...
+    validations:
+      required: true
+
+  - type: input
+    id: plasma-version
+    attributes:
+      label: Plasma & KWin version
+      description: Output of `plasmashell --version` and `kwin_wayland --version` (or `kwin_x11 --version`).
+      placeholder: "plasmashell 6.x.y / kwin_wayland 6.x.y"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: session
+    attributes:
+      label: Session type
+      options:
+        - Wayland (kwin_wayland)
+        - X11 (kwin_x11)
+    validations:
+      required: true
+
+  - type: input
+    id: commit
+    attributes:
+      label: Distribution & do-it commit
+      description: Your Linux distro and `git rev-parse --short HEAD` (or `do-it --version`).
+      placeholder: "Arch Linux / commit acd0d40 (do-it 0.1.0)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: brain
+    attributes:
+      label: Brain & speech engine
+      options:
+        - Claude Code (MCP) + local Whisper
+        - Claude Code (MCP) + Deepgram
+        - Claude Code (MCP) + Sarvam
+        - Gemini Live
+        - CLI (`do-it run`) / MCP (`do-it mcp`)
+    validations:
+      required: true
+
+  - type: textarea
+    id: doctor
+    attributes:
+      label: "`do-it doctor` output (and optional `do-it profile --json`)"
+      description: Run `.venv/bin/do-it doctor` (and optionally `do-it profile --json` for KWin/shortcut issues; redact any personal window titles). Note that `do-it doctor` prints plain text.
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant log lines (optional)
+      description: Relevant lines from `~/.do-it/app.log`. Read them first and remove private window titles or spoken text. Never paste keys.
+      render: text

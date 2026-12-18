@@ -1,0 +1,37 @@
+name: Feature or desktop support
+description: Propose a new feature, model integration, or Linux desktop/compositor backend
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What you want to say or support, and what should happen
+      description: Describe the capability, workflow, or desktop environment you want Do It to support.
+    validations:
+      required: true
+
+  - type: textarea
+    id: workaround
+    attributes:
+      label: What you do today instead
+      description: How do you currently handle this (manual steps, custom script, or another tool)?
+    validations:
+      required: false
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Desktop / compositor, distribution, and brain (if relevant)
+      description: Especially helpful for desktop-support proposals (e.g., GNOME Wayland, Sway, River, NixOS, Fedora).
+      placeholder: "Fedora 42, GNOME 48 Wayland, Claude Code"
+    validations:
+      required: false
+
+  - type: textarea
+    id: safety-notes
+    attributes:
+      label: Safety or guardrail considerations (optional)
+      description: Any risky actions, protected windows, or permission details to keep in mind.
+    validations:
+      required: false

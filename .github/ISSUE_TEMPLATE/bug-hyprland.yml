@@ -1,0 +1,79 @@
+name: Bug report (Hyprland / Wayland / X11)
+description: Report a bug on Hyprland, another Wayland compositor, or X11
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. Run `do-it doctor` first—it checks screen capture, input control, `evdev`/`input` group permissions, AT-SPI, and provider keys (names only).
+        **Never paste API keys, `.env` contents, or unredacted personal logs.**
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What you said or typed, and what happened
+      description: Describe the voice/text request, what Do It did, and what you expected instead.
+      placeholder: |
+        Said: "..."
+        Actual: ...
+        Expected: ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Start `do-it app` (or `do-it run ...`)
+        2. ...
+    validations:
+      required: true
+
+  - type: input
+    id: desktop
+    attributes:
+      label: Compositor / desktop, session & distribution
+      description: Include compositor version (e.g. `Hyprland 0.57`, Sway, GNOME, X11) and Linux distribution.
+      placeholder: "Arch Linux, Hyprland 0.57 (Wayland)"
+    validations:
+      required: true
+
+  - type: input
+    id: commit
+    attributes:
+      label: do-it version / commit
+      description: Output of `do-it --version` and `git rev-parse --short HEAD`.
+      placeholder: "do-it 0.1.0 (acd0d40)"
+    validations:
+      required: false
+
+  - type: dropdown
+    id: brain
+    attributes:
+      label: Brain & speech engine
+      options:
+        - Claude Code (MCP) + local Whisper
+        - Claude Code (MCP) + Deepgram
+        - Claude Code (MCP) + Sarvam
+        - Gemini Live
+        - CLI (`do-it run`) / MCP (`do-it mcp`)
+    validations:
+      required: true
+
+  - type: textarea
+    id: doctor
+    attributes:
+      label: "`do-it doctor` output"
+      description: Paste the output of `.venv/bin/do-it doctor`.
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant log lines (optional)
+      description: Relevant lines from `~/.do-it/app.log`. Read them first and remove private window titles or spoken text. Never paste keys.
+      render: text

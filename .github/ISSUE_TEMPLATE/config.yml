@@ -1,5 +1,14 @@
 blank_issues_enabled: false
 contact_links:
+  - name: Documentation
+    url: https://github.com/mananb0305/do-it/tree/main/docs
+    about: Setup guides for KDE Plasma, Hyprland, CLI/MCP, safety rules, and benchmarks.
+  - name: Live Demo & Overview
+    url: https://mananb0305.github.io/do-it/
+    about: Interactive overview and demos of Do It on Linux.
+  - name: Discussions & Questions
+    url: https://github.com/mananb0305/do-it/discussions
+    about: Ask questions, share setups, or discuss desktop support ideas.
   - name: Report a vulnerability
     url: https://github.com/mananb0305/do-it/security/advisories/new
     about: Please report security issues privately, not as a public issue.
