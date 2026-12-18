@@ -15,7 +15,7 @@ import json
 import os
 import tempfile
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from ..act.events import OSEvent
 from ..safety.user_rules import UserRules, refusal as broken
@@ -28,7 +28,7 @@ const who = w => [String(w.resourceClass), String(w.desktopFileName)];
 const which = w => [String(w.internalId), String(w.caption)];
 const out = {active: a ? [...who(a), ...which(a)] : ["", ""], wins: []};
 for (const w of workspace.stackingOrder) {
-  if (w.minimized || w.hidden) continue;
+  if (w.minimized || w.hidden || w.dock || w.specialWindow) continue;
   if (!w.onAllDesktops && !w.desktops.includes(workspace.currentDesktop)) continue;
   const g = w.frameGeometry;
   out.wins.push([...who(w), g.x, g.y, g.width, g.height, ...which(w)]);
@@ -73,6 +73,19 @@ def parse_report(text: str) -> Desk:
     return Desk(lower(active[:2]), windows, focus=next((w for w in windows if active[2:3] == [w.id]), None))
 
 
+def _load_combos() -> frozenset[tuple[int, str]]:
+    try:
+        from . import kwin
+
+        return frozenset(
+            (b["modmask"], b["key"].lower())
+            for b in kwin.keybinds()
+            if b.get("key") and not b.get("mouse") and not b.get("non_consuming") and not b.get("submap")
+        )
+    except Exception:
+        return frozenset()
+
+
 class KWinDesk:
     """Reads the desk from KWin with a one-shot script (a few ms)."""
 
@@ -85,6 +98,7 @@ class KWinDesk:
             f.write(SCRIPT % (self.conn.unique_name, IFACE))
         self.name = "do-it-guard-" + self.conn.unique_name.lstrip(":").replace(".", "-")
         self.lock = threading.Lock()
+        self.combos = _load_combos()
 
     def __call__(self) -> Desk:
         from jeepney import DBusAddress, MatchRule, new_method_call, new_method_return
@@ -104,7 +118,9 @@ class KWinDesk:
                     self.conn.send_message(new_method_return(msg))
             finally:
                 call(self.conn, new_method_call(scripting, "unloadScript", "s", (self.name,)))
-        return parse_report(msg.body[0])
+        desk = parse_report(msg.body[0])
+        combos = getattr(self, "combos", frozenset())
+        return replace(desk, combos=combos) if combos else desk
 
     def close(self) -> None:
         try:

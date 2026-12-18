@@ -34,4 +34,13 @@ def desktop() -> str:
 
     if socket_path():
         return "hyprland"
-    return os.environ.get("XDG_CURRENT_DESKTOP", "").split(":")[0].lower()
+    for var in ("XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP", "DESKTOP_SESSION"):
+        raw = os.environ.get(var, "").strip()
+        if not raw:
+            continue
+        for part in raw.split(":"):
+            name = part.strip().rsplit("/", 1)[-1].lower()
+            if not name:
+                continue
+            return "kde" if name in ("plasma", "plasmawayland") else name
+    return ""
