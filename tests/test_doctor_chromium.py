@@ -49,3 +49,16 @@ def test_an_ok_row_and_a_bus_that_cannot_be_read_add_no_note():
 
 def test_doctor_lists_the_row():
     assert "Chromium a11y" in [name for name, _, _ in doctor.checks()]
+
+
+def test_chromium_pids_uses_kwin_on_kde_and_falls_back_to_proc(monkeypatch):
+    monkeypatch.setattr(doctor, "desktop", lambda: "kde")
+    monkeypatch.setattr("do_it.linux.kwin.clients", lambda: [{"class": "chromium", "pid": 4242}, {"class": "kate", "pid": 99}])
+    assert doctor._chromium_pids(None) == [4242]
+
+    def fail():
+        raise RuntimeError("kwin down")
+
+    monkeypatch.setattr("do_it.linux.kwin.clients", fail)
+    pids = doctor._chromium_pids(None)
+    assert isinstance(pids, list) and 4242 not in pids

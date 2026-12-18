@@ -1,16 +1,17 @@
 """What Do It knows about this desk before it looks at the screen: the
-machine, the desktop's own rules (Hyprland binds, workspaces) and the
-installed apps, as compact text for the brains' prompts.
+machine, the desktop's own rules (Hyprland binds or KDE Plasma shortcuts,
+workspaces) and the installed apps, as compact text for the brains' prompts.
 
 Only read-only, non-secret sources: /etc, /proc, /sys, Hyprland's j/* queries,
-desktop entries, xdg-mime and ~/.config/lucid/keybinds.json. Never the
-environment, .env, other home files, a bind's command or argument, an entry's
-Exec line, the hostname or the user name."""
+KWin/kglobalaccel D-Bus queries, desktop entries, xdg-mime and
+~/.config/lucid/keybinds.json. Never the environment, .env, other home files,
+a bind's command or argument, an entry's Exec line, the hostname or the user name."""
 from __future__ import annotations
 
 import functools
 import json
 import re
+import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -37,6 +38,21 @@ ESSENTIALS = tuple(re.compile(p, re.I) for p in (
     r"^move window to workspace \d+$", r"close window", r"fullscreen", r"floating", r"scratchpad|stash",
     r"screenshot", r"^terminal$", r"file manager", r"show keybinds",
 ))
+KDE_ESSENTIALS = tuple(re.compile(p, re.I) for p in (
+    r"application launcher|rofi launcher", r"\bkrunner\b", r"^walk through windows$",
+    r"^switch to desktop \d+$", r"^window to desktop \d+$",
+    r"spectacle|capture (rectangular|entire|active|current)",
+    r"^konsole$", r"^dolphin$", r"^lock session$", r"^show desktop$",
+))
+_KDE_CATEGORIES = {
+    "kwin": "KWin",
+    "plasmashell": "Plasma",
+    "ksmserver": "Session",
+    "kmix": "Audio",
+    "org_kde_powerdevil": "Power",
+    "kde keyboard layout switcher": "Keyboard",
+}
+_KDE_CATEGORY_ORDER = ("Essentials", "KWin", "Plasma", "Session", "Apps", "Audio", "Power", "Keyboard")
 MODS = ((64, "super"), (4, "ctrl"), (8, "alt"), (1, "shift"))
 
 Hypr = Callable[[str], object]
@@ -186,6 +202,24 @@ def read_desktop(hypr: Hypr, session: str, lucid: bool) -> Desktop:
     )
 
 
+def _collect_combos(binds: list[dict]) -> tuple[dict[str, list[str]], dict[str, str]]:
+    combos: dict[str, list[str]] = {}
+    components: dict[str, str] = {}
+    for b in binds:
+        desc, key = b.get("description", ""), b.get("key", "")
+        if not desc or not key or b.get("non_consuming"):  # non-consuming binds only watch input
+            continue
+        mods = [name for bit, name in MODS if b["modmask"] & bit]
+        key = key.lower()
+        combo = "super" if mods == ["super"] and key in ("super_l", "super_r") else "+".join(mods + [key])
+        combos.setdefault(desc, [])
+        if combo not in combos[desc]:
+            combos[desc].append(combo)
+        if comp := b.get("component", ""):
+            components.setdefault(desc, comp)
+    return combos, components
+
+
 def read_keys(hypr: Hypr, keybinds: Path) -> tuple[Key, ...]:
     """Binds by description, with the category Lucid's keybinds.json gives each. Only a bind's
     keys and description are read: its dispatcher argument can hold a command with secrets."""
@@ -196,17 +230,7 @@ def read_keys(hypr: Hypr, keybinds: Path) -> tuple[Key, ...]:
             categories.append((re.compile(f"^{pattern}$"), b.get("category", "")))
     default = "Other" if categories else "Keys"
 
-    combos: dict[str, list[str]] = {}
-    for b in hypr("j/binds"):
-        desc, key = b.get("description", ""), b.get("key", "")
-        if not desc or not key or b.get("non_consuming"):  # non-consuming binds only watch input
-            continue
-        mods = [name for bit, name in MODS if b["modmask"] & bit]
-        key = key.lower()
-        combo = "super" if mods == ["super"] and key in ("super_l", "super_r") else "+".join(mods + [key])
-        combos.setdefault(desc, [])
-        if combo not in combos[desc]:
-            combos[desc].append(combo)
+    combos, _ = _collect_combos(hypr("j/binds"))
 
     def category(desc: str) -> str:
         if any(p.search(desc) for p in ESSENTIALS):
@@ -251,6 +275,132 @@ def read_window_rules(lucid: bool) -> WindowRules:
         # The user's own account of their setup; Hyprland gives no way to check it.
         notes.insert(1, "Apps started from the Super launcher open on a new workspace of their own.")
     return WindowRules(tuple(notes))
+
+
+def read_displays_kde() -> tuple[Display, ...]:
+    """Read KDE Plasma displays from KWin, falling back to `displays.list_displays()`."""
+    from . import kwin
+    from .displays import list_displays
+
+    try:
+        mons = kwin.monitors()
+    except Exception:
+        mons = []
+    if mons:
+        return tuple(
+            Display(
+                m["name"],
+                f"{m['width']}x{m['height']}@{round(m['refreshRate'])}Hz"
+                if m.get("refreshRate") else f"{m['width']}x{m['height']}",
+                m["scale"],
+                f"{m['x']},{m['y']}",
+                m.get("transform", 0),
+                bool(m.get("focused")),
+            )
+            for m in mons
+        )
+    displays = list_displays()
+    if not displays:
+        raise RuntimeError("No KDE displays found")
+    return tuple(
+        Display(
+            f"display-{d.display_id}",
+            f"{round(d.width_pt * d.scale)}x{round(d.height_pt * d.scale)}",
+            d.scale,
+            f"{round(d.x)},{round(d.y)}",
+            0,
+            d.is_main,
+        )
+        for d in displays
+    )
+
+
+def _kde_version() -> str:
+    if shutil.which("kwin_wayland"):
+        try:
+            done = subprocess.run(["kwin_wayland", "--version"], capture_output=True, text=True, timeout=1)
+            if done.returncode == 0:
+                if m := re.search(r"(\d+\.\d+(?:\.\d+)*)", done.stdout):
+                    return f"KDE Plasma {m.group(1)}"
+        except Exception:
+            pass
+    return "KDE Plasma"
+
+
+def read_desktop_kde(session: str) -> Desktop:
+    """Read KDE Plasma desktop metadata, keyboard layout, and virtual desktops from KWin."""
+    from . import kwin
+
+    raw = kwin.query_desk()
+    try:
+        layout, variant, options = kwin.keyboard_layout()
+    except Exception:
+        layout, variant, options = "", "", ""
+    keyboard = ", ".join(p for p in (
+        layout + (f" ({variant})" if variant else ""),
+        f"options {options}" if options else "",
+    ) if p)
+    all_desktops = raw.get("desktops") or ()
+    cur_num = (raw.get("desktop") or {}).get("number")
+    desktops = []
+    for d in all_desktops:
+        num = d.get("number")
+        name = (d.get("name") or "").strip()
+        label = f"{num}: {name}" if num and name else name or (f"Desktop {num}" if num else "")
+        if label:
+            if cur_num and num == cur_num and len(all_desktops) > 1:
+                label += " (current)"
+            desktops.append(label)
+    return Desktop(
+        name=_kde_version(),
+        session=session,
+        shell="Plasma",
+        keyboard=keyboard,
+        workspace_rules=tuple(desktops),
+    )
+
+
+def read_keys_kde() -> tuple[Key, ...]:
+    """Read KDE global shortcuts from `kwin.keybinds()` grouped into Essentials and components."""
+    from . import kwin
+
+    combos, components = _collect_combos(kwin.keybinds())
+    all_essentials = ESSENTIALS + KDE_ESSENTIALS
+
+    def category(desc: str) -> str:
+        if any(p.search(desc) for p in all_essentials):
+            return "Essentials"
+        comp = components.get(desc, "")
+        low = comp.lower()
+        if low in _KDE_CATEGORIES:
+            return _KDE_CATEGORIES[low]
+        if low.endswith(".desktop"):
+            return "Apps"
+        return comp or "Keys"
+
+    keys = []
+    for desc, cs in combos.items():
+        cs.sort(key=lambda c: "mouse" in c)
+        keys.append(Key(desc, tuple(cs[:3]), category(desc)))
+    rank = {c: i for i, c in enumerate(_KDE_CATEGORY_ORDER)}
+
+    def essential_idx(k: Key) -> int:
+        return next((i for i, p in enumerate(all_essentials) if p.search(k.desc)), len(all_essentials))
+
+    def natural_key(desc: str) -> tuple:
+        return tuple((0, int(p)) if p.isdigit() else (1, p.lower()) for p in re.split(r"(\d+)", desc))
+
+    keys.sort(key=lambda k: (rank.get(k.category, len(rank)), k.category, essential_idx(k), natural_key(k.desc)))
+    return _collapse_numbered(keys)
+
+
+def read_window_rules_kde() -> WindowRules:
+    return WindowRules((
+        "KDE Plasma does not expose KWin window rules over D-Bus, so custom placement rules are not listed here.",
+        "A window can live on another virtual desktop, be minimized, or be pinned across all desktops: "
+        "use focus or switch desktops to reach it.",
+        "Panels and docks (plasmashell) stay above normal windows; Do It's own windows are excluded from window lookup.",
+    ))
 
 
 
@@ -326,20 +476,36 @@ def read_profile(root: Path = Path("/"), hypr: Hypr | None = None, keybinds: Pat
     from . import desktop, session_type
     from .hyprland import ask, socket_path
 
+    session = session_type()
+    desk_name = desktop()
+    apps = _soft(read_apps, app_dirs, *(_soft(xdg_defaults) or ("", "")))
+    protected = _soft(lambda: tuple(load_config().protected_apps))
+
+    if hypr is None and desk_name == "kde":
+        kde_desktop = _soft(read_desktop_kde, session)
+        return DeskProfile(
+            machine=_soft(read_machine, root),
+            displays=_soft(read_displays_kde),
+            desktop=kde_desktop or Desktop("kde", session),
+            keys=_soft(read_keys_kde),
+            window_rules=read_window_rules_kde() if kde_desktop else None,
+            apps=apps,
+            protected=protected,
+        )
+
     if hypr is None:
         path = socket_path()
         hypr = lambda command: ask(command, path)  # noqa: E731
     lucid = keybinds.is_file()
-    session = session_type()
     hyprland = _soft(read_desktop, hypr, session, lucid)
     return DeskProfile(
         machine=_soft(read_machine, root),
         displays=_soft(read_displays, hypr),
-        desktop=hyprland or Desktop(desktop() or "unknown", session),
+        desktop=hyprland or Desktop(desk_name or "unknown", session),
         keys=_soft(read_keys, hypr, keybinds),
         window_rules=read_window_rules(lucid) if hyprland else None,
-        apps=_soft(read_apps, app_dirs, *(_soft(xdg_defaults) or ("", ""))),
-        protected=_soft(lambda: tuple(load_config().protected_apps)),
+        apps=apps,
+        protected=protected,
     )
 
 
@@ -373,7 +539,9 @@ def _render(p: DeskProfile, keep: dict[str, int]) -> str:
     if p.window_rules:
         out += ["", "## How windows open"] + [f"- {n}" for n in p.window_rules.notes]
     if p.keys:
-        out += ["", "## Keys (Hyprland binds; super is the Windows key)"]
+        is_kde = bool(p.desktop and ("kde" in p.desktop.name.lower() or "plasma" in p.desktop.name.lower()))
+        keys_label = "KDE Plasma shortcuts" if is_kde else "Hyprland binds"
+        out += ["", f"## Keys ({keys_label}; super is the Windows key)"]
         category = None
         for k in p.keys[:keep["keys"]]:
             if k.category != category:

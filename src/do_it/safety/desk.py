@@ -58,7 +58,7 @@ LEARNED = tuple((re.compile(p, re.I), ask) for p, ask in (
     (r"exit hyprland|\blog ?out\b|sign ?out|end (the )?session|shut ?down|power ?off|reboot|restart (the )?(pc|computer|system)",
      "Log out of this session?"),
     (r"\block\b", "Lock the screen?"),
-    (r"command launcher|\brunner\b|run (a )?command|run prompt|\brun dialog\b",
+    (r"command launcher|\bk?runner\b|run (a )?command|run prompt|\brun dialog\b",
      "Open the runner, which runs whatever is typed next?"),
     (r"kill window|kill active|force.?(quit|kill|close)", "Kill this window?"), (r"\bquit\b", "Quit this app?"),
     (r"\breload\b", "Reload the desktop, which restarts the shell?"),
@@ -73,7 +73,8 @@ DISPATCHERS = tuple((re.compile(p), ask) for p, ask in (
 # What a bind that asks nothing does, when it only moves around the desktop: the compositor takes these keys and the
 # focused app never sees them, so they cannot type into a chat. Anything else a bind does is not on this list.
 NAVIGATION = re.compile(
-    r"workspace|launcher|overview|window switcher|^focus\b|move focus|fullscreen|floating|scratchpad|stash", re.I)
+    r"workspace|\bdesktop\b|launcher|overview|window switcher|walk through windows|present windows|grid view|"
+    r"^focus\b|move focus|fullscreen|floating|scratchpad|stash", re.I)
 NAVIGATING_DISPATCHERS = re.compile(r"workspace|movefocus|focuswindow|cyclenext|fullscreen|togglefloating")
 
 
@@ -143,14 +144,25 @@ def installed_terminals() -> tuple[str, ...]:
 
 
 def read(hypr: Callable[[str], object] | None = None, terminals: tuple[str, ...] | None = None) -> Knowledge:
-    """From the running Hyprland's binds and the installed terminals; the built-in lists when they cannot be read."""
+    """From the running compositor's binds (Hyprland or KDE Plasma) and the installed terminals;
+    the built-in lists when they cannot be read."""
+    binds: list[dict] = []
     try:
-        if hypr is None:
-            from ..linux.hyprland import ask, socket_path
+        if hypr is not None:
+            binds = list(hypr("j/binds"))
+        else:
+            from ..linux import desktop
 
-            path = socket_path()
-            hypr = lambda command: ask(command, path)  # noqa: E731
-        binds = hypr("j/binds")
+            desk_name = desktop()
+            if desk_name == "hyprland":
+                from ..linux.hyprland import ask, socket_path
+
+                if path := socket_path():
+                    binds = list(ask("j/binds", path))
+            elif desk_name == "kde":
+                from ..linux import kwin
+
+                binds = list(kwin.keybinds())
     except Exception:
         binds = []
-    return learn(list(binds), installed_terminals() if terminals is None else terminals)
+    return learn(binds, installed_terminals() if terminals is None else terminals)

@@ -78,6 +78,25 @@ def _monitor_row(kind: str) -> tuple[str, str, str]:
     return ("Input monitor", "MISSING", why)
 
 
+def _window_guard_row(kind: str) -> tuple[str, str, str] | None:
+    if kind != "wayland":
+        return None
+    desk = desktop()
+    if desk == "kde":
+        from . import kwin
+
+        if kwin.is_available():
+            return ("Window guard", "ok", "KWin scripting (protected apps, windows)")
+        return ("Window guard", "MISSING", "org.kde.KWin /Scripting not reachable")
+    if desk == "hyprland":
+        from . import hyprland
+
+        if hyprland.socket_path():
+            return ("Window guard", "ok", "Hyprland IPC")
+        return ("Window guard", "MISSING", "Hyprland socket not reachable")
+    return None
+
+
 def _a11y_row() -> tuple[str, str, str]:
     from .atspi import status
 
@@ -91,16 +110,25 @@ CHROMIUM_FLAG = "--force-renderer-accessibility"
 
 
 def _chromium_pids(clients: list[dict] | None) -> list[int]:
-    """Processes of Chromium-family browsers: their windows on Hyprland, else their names in /proc."""
+    """Processes of Chromium-family browsers: their windows on Hyprland/KDE, else their names in /proc."""
     from pathlib import Path
 
     from .launch import browser_kind
 
     if clients is None:
-        from . import hyprland
+        desk = desktop()
+        if desk == "hyprland":
+            from . import hyprland
 
-        path = hyprland.socket_path()
-        clients = hyprland.ask("j/clients", path) if path else None
+            path = hyprland.socket_path()
+            clients = hyprland.ask("j/clients", path) if path else None
+        elif desk == "kde":
+            from . import kwin
+
+            try:
+                clients = kwin.clients()
+            except Exception:
+                clients = None
     if clients is not None:
         return list(dict.fromkeys(c["pid"] for c in clients if browser_kind(c) == "chromium" and c.get("pid")))
     pids = []
@@ -151,12 +179,19 @@ def _mic_row() -> tuple[str, str, str]:
 
 def checks() -> list[tuple[str, str, str]]:
     kind = session_type()
-    rows = [("Session", kind, desktop() or "")]
+    desk = desktop()
+    rows = [("Session", kind, desk or "")]
     for fn in (_capture_row, _input_row, _monitor_row):
         try:
             rows.append(fn(kind))
         except Exception as exc:
             rows.append((fn.__name__.strip("_").replace("_row", "").title(), f"ERROR {exc}", ""))
+    if kind == "wayland" and desk in ("kde", "hyprland"):
+        try:
+            if row := _window_guard_row(kind):
+                rows.append(row)
+        except Exception as exc:
+            rows.append(("Window guard", f"ERROR {exc}", ""))
     rows.append(_a11y_row())
     try:
         rows.append(_chromium_row())
@@ -185,6 +220,16 @@ def fix_for(name: str, kind: str | None = None) -> str | None:
         return "Live mode cannot click or type: the X server has no XTEST extension."
     if name == "Input monitor":
         return f"Esc twice (the stop key) and stop-on-touch do not work, so --live refuses to start. To fix, {INPUT_GROUP_FIX}"
+    if name == "Window guard":
+        desk = desktop()
+        if desk == "kde":
+            return ("KWin scripting (org.kde.KWin /Scripting) is not reachable, so protected-app checks and window "
+                    "lookup cannot run. Run inside a KDE Plasma Wayland session (kwin_wayland) with KWin scripting enabled.")
+        if desk == "hyprland":
+            return ("Hyprland's IPC socket is not reachable, so protected-app checks and window lookup cannot run. "
+                    "Run inside a Hyprland session or check HYPRLAND_INSTANCE_SIGNATURE and XDG_RUNTIME_DIR.")
+        return ("Desktop window guard IPC is not reachable. On KDE Plasma Wayland check kwin_wayland and KWin "
+                "scripting (org.kde.KWin /Scripting); on Hyprland check the Hyprland IPC socket.")
     if name == "Accessibility":
         return (f"AT-SPI is not running, so {APP_NAME} only reads the screen from pixels. Install at-spi2-core "
                 "and log in again.")
@@ -215,4 +260,14 @@ def notes(rows: list[tuple[str, str, str]]) -> list[str]:
     if by.get("Input control", ("", ""))[1].startswith("RemoteDesktop"):
         out.append("The first --live run on Wayland shows your desktop's screen-sharing and remote-control "
                    "dialog. Allow it once; the grant is remembered until you revoke it.")
+    if by.get("Session", ("", ""))[1] == "kde" or "KWin" in by.get("Window guard", ("", ""))[1]:
+        if not shutil.which("kscreen-doctor"):
+            out.append("kscreen-doctor is not installed, so KDE display layout detection falls back to XWayland. "
+                       "Install kscreen (Arch: sudo pacman -S kscreen) or libkscreen for accurate multi-monitor layout.")
+        if not shutil.which("wl-paste"):
+            out.append("wl-paste is not installed, so phone clipboard image transfer (transfer clipboard) will not "
+                       "work. Install wl-clipboard (Arch: sudo pacman -S wl-clipboard).")
+        if by.get("Window guard", ("", ""))[0] == "MISSING":
+            out.append("Plasma Global Shortcuts (System Settings -> Keyboard -> Shortcuts) and KWin window checks "
+                       "require a running Plasma Wayland session.")
     return out
