@@ -62,7 +62,9 @@ VETO = re.compile("|".join(f"(?:{p})" for p in (
     r"\bmyself\b", r"\bme\b", r"\bmy (?:ok|okay|go|go-ahead|permission|signoff|say|nod)\b", r"\bfor my\b",
     r"\blook(?:s|ed)? (?:at|over)\b",
     # not a message to a person: another place to send to, a file, money, an amount
-    r"\bprinter\b", r"\btrash\b", r"\bbin\b", r"\brecycle\b", r"\bspam\b", r"\bjunk\b", r"\barchive\w*", r"\bphone\b",
+    r"\bprinter\b", r"\btrash\b", r"\bbin\b", r"\brecycle\b", r"\bspam\b", r"\bjunk\b", r"\barchive\w*",
+    # the phone or mobile the send goes to; "on my phone", "my phone's WhatsApp" only say where the user sends from
+    r"\bto (?:(?:my|the|your|his|her|their|our|a) )?(?:phone|mobile)\b(?!')",
     r"\bclipboard\b", r"\bnull\b", r"\bdrive\b", r"\bfolder\b", r"\bdesktop\b", r"\bdevice\b", r"\bfiles?\b", r"/",
     r"\bmoney\b", r"\bfunds?\b", r"\bcash\b", r"\bpay\w*", r"\bdollars?\b", r"\brupees?\b", r"\beuros?\b", r"\bpounds?\b",
     r"\bbucks\b", r"\busd\b", r"\binr\b", r"\btransfer\w*", r"\bwire\b", r"\binvoice\w*", r"\bdonat\w*", r"\d",

@@ -281,7 +281,7 @@ def test_hyprland_gives_the_keyboard_back_only_when_the_warp_home_took_it(monkey
     was = keeper.before()
     active[0] = "0xusers"  # follow_mouse moved it with the pointer
     keeper.after(was)
-    assert log[-1] == "dispatch focuswindow address:0xclicked"
+    assert log[-1] == '/dispatch hl.dsp.focus({ window = "address:0xclicked" })', "the Lua form Hyprland 0.57 takes"
 
 
 @pytest.mark.parametrize("follow, warps, needed", [(1, True, True), (0, True, False), (2, True, False),

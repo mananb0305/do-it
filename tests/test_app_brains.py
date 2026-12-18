@@ -352,6 +352,12 @@ def test_the_stable_part_of_the_prompt_comes_first_so_it_stays_cached():
     assert prompt.startswith(brains.GUIDE)  # the desk profile, which varies by machine, only follows
 
 
+def test_with_a_phone_the_model_is_told_it_may_close_the_mirror_with_its_own_line():
+    from do_it.linux.app import brains
+
+    assert 'mirror off' in brains.guide(phone=True) and 'mirror off' not in brains.guide()
+
+
 def test_do_it_timing_stamps_the_request_the_spawn_and_each_event_of_the_stream(claude, monkeypatch, tmp_path):
     log = tmp_path / "timing.jsonl"
     monkeypatch.setenv("DO_IT_TIMING", str(log))
@@ -798,7 +804,9 @@ def test_the_guide_prefers_open_and_focus_to_typing_into_a_launcher_and_the_mous
     guide = brains.GUIDE
     assert 'open "' in guide and 'focus "' in guide and "launcher" in guide and "workspace key" in guide
     assert "mouse" in guide and "chat or mail" in guide and "shortcut" in guide
-    assert len(guide) < 3300  # read on every turn: the new lines replace the old advice, they do not pile on
+    # read on every turn: the new lines replace the old advice, they do not pile on (3700: how sends go, from a live
+    # session that asked for a go-ahead in words over and over)
+    assert len(guide) < 3700
 
 
 def test_the_act_tool_lists_open_and_focus_and_says_what_each_does():

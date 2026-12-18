@@ -273,7 +273,7 @@ THEMED = LAYER_SHELL + textwrap.dedent("""
         v = app.island._view
         middle = v.local(v.drawn.rect) if v.drawn else None
         x, y = w // 2, int(middle.y + middle.h / 2) if middle else 0
-        drawn = (alpha_at(ink, 140, 100) or 0) > 200 and alpha_at(panel, 20, 20) and middle and alpha_at(pill, x, y)
+        drawn = (alpha_at(ink, 140, 100) or 0) > 200 and alpha_at(panel, 20, 20) and middle and (alpha_at(pill, x, y) or 0) > 200
         if not drawn and time.monotonic() < deadline:
             return GLib.SOURCE_CONTINUE
         out["pill corners"] = [alpha_at(pill, x, y) for x, y in ((1, 1), (w - 2, 1), (1, h - 2), (w - 2, h - 2))]

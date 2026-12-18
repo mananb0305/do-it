@@ -63,14 +63,14 @@ class Capsule:
     alpha: float
 
 
-SHADOW = 24.0  # room the soft shadow takes around the capsule inside the fixed surface
+SHADOW = 28.0  # room the soft shadow takes around the capsule inside the fixed surface
 GAP = 12.0  # between the top of a dock layer and the pill
 EDGE_GAP = 20.0  # between the screen's bottom edge (or its bottom reserved zone) and the pill, with no dock
-PILL_H = 40.0
-DOT_W, PILL_W, CARD_W, CARD_H = 52.0, 440.0, 520.0, 120.0
-CARD_RADIUS = 26.0
-LINE_H = 21.0  # one line of an expanded capsule's words (the view's CSS pins line-height to it)
-TALL_H = 62.0  # an expanded pill without its lines: padding above and below, the head row and the gap under it
+PILL_H = 48.0
+DOT_W, PILL_W, CARD_W, CARD_H = 62.0, 528.0, 624.0, 144.0
+CARD_RADIUS = 32.0
+LINE_H = 25.0  # one line of an expanded capsule's words (the view's CSS pins line-height to it)
+TALL_H = 74.0  # an expanded pill without its lines: padding above and below, the head row and the gap under it
 
 
 def base(screen: Screen) -> float:

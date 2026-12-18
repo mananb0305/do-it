@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import subprocess
 import threading
 import time
@@ -30,7 +31,7 @@ from typing import TYPE_CHECKING, Callable
 from ..act.port import INPUT_VERBS, InputPort
 from ..capture.ring import FrameRing
 from ..clock import SessionClock
-from ..commands import Command
+from ..commands import Command, Rejected, format_command, quote
 from ..config import Config
 from ..control import Lease
 from ..safety.consequence import Where
@@ -38,11 +39,12 @@ from ..safety.rules import NEVER_SECRET, secret_in
 from ..safety.user_rules import UserRules, refusal as broken
 from ..types import Frame
 from . import _transfer
-from ._adb import NO_PHONE, OFFLINE, SEVERAL, UNAUTHORIZED, Adb, AdbError, Cancelled, DeviceState, Unavailable
+from ._adb import UI_LOOK_TIMEOUT_S, WIFI_MAX_SIZE, Adb, AdbError, Cancelled, DeviceState, Rejoin, Unavailable, choose
 from ._eyes import Eyes, SnapEyes, StreamEyes, grey, phone_display
 from ._hands import AdbHands, PhoneBackend, plan_adb, plan_phone
 from ._link import Link, LinkFailed, ScrcpyLink
-from ._mirror import Mirror
+from ._mirror import NAME_GAP, NAME_H, TITLE, Mirror, Rect, name_band
+from ._ui import PhoneControl, listing as ui_listing, parse_ui, password_focused as ui_password_focused, pick as ui_pick
 from ._watch import STALE_S, ForegroundWatch, TouchWatch
 from ._wire import Size
 from .apps import LOCKED, UNKNOWN_APP, Fence, Foreground, PhoneApp, Refusal, labelled, refusal, resolve
@@ -55,12 +57,13 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 ENGAGED_S = 3.0  # after a phone batch ends, a finger on the glass still counts as a takeover for this long
-OPS = frozenset({"open", "transfer", "home", "back", "recents"})  # verbs run over adb by `op`, never as touches
+OPS = frozenset({"open", "transfer", "home", "back", "recents", "mirror"})  # verbs run by `op`, never as touches
 DEVICE = "phone"  # Where.device for anything on the phone
 OPEN_WAIT_S = 3.0  # `open` waits this long for the app to come to the front
 OPEN_POLL_S = 0.2
+LABEL_ABOVE = NAME_H + NAME_GAP  # points above a mirror window that its name takes: Session.frame_mask covers them too
 # Lines that put something on the phone's screen: refused while a finger on it cannot be seen (TouchWatch dead).
-HANDS = (INPUT_VERBS - {"wait"}) | (OPS - {"transfer"})
+HANDS = (INPUT_VERBS - {"wait"}) | (OPS - {"transfer", "mirror"})
 NO_FINGER = "can't see your finger on the phone, so I won't touch it"
 NO_TOUCHSCREEN = f"{NO_FINGER}: its touchscreen cannot be read over adb (drawing and transfer still work)"
 WATCH_ENDED = f"{NO_FINGER}: the watch on its touchscreen ended, and the next phone call starts it again"
@@ -69,6 +72,9 @@ UNLINKED = Unavailable("the phone is not linked yet")
 NO_PICTURE = Unavailable("the phone sends no picture", "unplug the phone and plug it in again")
 PRESSED = {"home": "the phone's home screen is in front", "back": "pressed Back on the phone",
            "recents": "the phone's recent apps are shown"}
+MIRRORED = {None: "the phone mirror is shown", "left": "the phone mirror is at the left of the screen",
+            "center": "the phone mirror is in the middle of the screen",
+            "right": "the phone mirror is at the right of the screen"}
 # What a link without one of its Caps cannot do, as the model reads it.
 NO_FINGER_LOST = ("see the user's finger on the phone, so taps, typing, keys, swipes, open, home, back and recents are "
                   "refused (drawing and transfer still work)")
@@ -147,15 +153,20 @@ class Rig:
 class Phone:
     def __init__(self, cfg: Config, *, rules: Callable[[], UserRules], on_touch: Callable[[float], None],
                  clock: SessionClock, adb: Adb | None = None, link: Callable[[Adb, int], Link] | None = None,
-                 mirror: Callable[[str, int], Mirror] | None = None) -> None:
+                 mirror: Callable[[str, int, str, float | None], Mirror] | None = None,
+                 on_mirror: Callable[[], None] = lambda: None) -> None:
         """`rules`: the user's rules now (swapped whole by Settings). `on_touch(mono)`: a finger on the glass while
         engaged, called on the touch watch's thread. `adb`, `link` (adb, max_size -> an open Link, raising
-        _link.LinkFailed) and `mirror` (serial, max_size -> Mirror) default to the real ones; tests pass
-        fakes.FakeAdb, a FakeLink factory and a Mirror over a fake desk. Builds nothing and starts nothing."""
+        _link.LinkFailed) and `mirror` (serial, max_size, title, corner -> Mirror) default to the real ones; tests pass
+        fakes.FakeAdb, a FakeLink factory and a Mirror over a fake desk. `on_mirror()`: the mirror came, went or moved
+        (on any thread). Builds nothing and starts nothing."""
         self.cfg, self.rules, self.on_touch, self.clock = cfg, rules, on_touch, clock
+        self.on_mirror = on_mirror
+        self._mirror_at: Rect | None = None  # where on_mirror was last told the mirror is, None for not on screen
         self.apps: tuple[PhoneApp, ...] = ()  # the phone's launchable apps, read once per link
         self.port: InputPort | None = None  # InputPort(backend, guard, planner=plan_phone), built by link()
         self._adb = adb or Adb()
+        self._rejoin = Rejoin()  # the phone linked last, asked back when it drops off Wi-Fi
         self._open = link or ScrcpyLink.open
         self._mirror_of = mirror or desk_mirror
         self._serial = self._model = ""
@@ -170,16 +181,21 @@ class Phone:
         self._idle: float | None = None  # time.monotonic() the last batch, act or op ended
         self._began: float | None = None  # time.monotonic() the phone batch running now (or the last one) came in
         self._shown: int | None = None  # the seq of the frame `look` last returned
+        self._ui: tuple[float, int, tuple[PhoneControl, ...]] = (0.0, -1, ())  # (mono, frame_seq, controls)
+        self._ui_backoff = 0.0  # time.monotonic() until which slow ui_dump is skipped in observe
         self._count = threading.Lock()
         self._linking = asyncio.Lock()
 
     async def link(self) -> PhoneNow:
         """Make the phone usable. Idempotent and cheap when it already is (one liveness check); linked again from step 1
         when a part that ran has ended (`_ended`). In order:
-        1. adb present and exactly one READY phone, else _adb.Unavailable (NO_ADB, NO_PHONE, UNAUTHORIZED, OFFLINE,
-           SEVERAL) with the fix the user reads. Never answers a prompt on the phone.
+        1. adb present and exactly one READY phone (_adb.choose: one phone on USB and Wi-Fi is one, over USB; with none,
+           the phone linked last is asked back over Wi-Fi first, _adb.Rejoin), else _adb.Unavailable (NO_ADB, NO_PHONE,
+           NO_WIFI, UNAUTHORIZED, OFFLINE, OFFLINE_WIFI, SEVERAL) with the fix the user reads. Never answers a prompt
+           on the phone.
         2. the app list (Adb.list_apps), once.
-        3. the channel: link(adb, cfg.phone_max_size) -> StreamEyes + PhoneBackend; on LinkFailed, SnapEyes + AdbHands.
+        3. the channel: link(adb, cfg.phone_max_size, at most WIFI_MAX_SIZE over Wi-Fi) -> StreamEyes + PhoneBackend;
+           on LinkFailed, SnapEyes + AdbHands.
         4. the port: InputPort(backend, guard=self's per-event guard, clock, planner=_hands.plan_phone, or plan_adb).
         5. ForegroundWatch and TouchWatch started; the mirror shown (a mirror that cannot show is not an error).
         Raises _adb.Unavailable; the session turns it into the model's error with reason and fix."""
@@ -192,22 +208,22 @@ class Phone:
         self._drop()
         try:
             devices = self._adb.devices()
+            if not any(d.state is DeviceState.READY for d in devices) and \
+                    self._rejoin.attempt(self._adb, time.monotonic()):
+                devices = self._adb.devices()
+            device = choose(devices, self._adb.serialno, self._rejoin.wifi)
+            serialno = self._adb.serialno(device.serial)
         except AdbError as exc:
             raise Unavailable(f"adb failed: {exc}", "unplug the phone and plug it in again") from exc
-        ready = [d for d in devices if d.state is DeviceState.READY]
-        if len(ready) > 1:
-            raise SEVERAL
-        if not ready:
-            states = {d.state for d in devices}
-            raise UNAUTHORIZED if DeviceState.UNAUTHORIZED in states else OFFLINE if DeviceState.OFFLINE in states \
-                else NO_PHONE
-        self._adb.attach(ready[0].serial)
-        self._serial, self._model = ready[0].serial, ready[0].model
+        self._adb.attach(device.serial)
+        self._rejoin.linked(device, serialno)
+        self._serial, self._model = device.serial, device.model
         try:
             self.apps = self._adb.list_apps()
         except AdbError as exc:
             log.warning("could not read the phone's apps: %s", exc)
-        size, ring = self.cfg.phone_max_size, self.cfg.ring_size
+        size = min(self.cfg.phone_max_size, WIFI_MAX_SIZE) if device.wifi else self.cfg.phone_max_size
+        ring = self.cfg.ring_size
         foreground = ForegroundWatch(self._adb, self.engaged)
         foreground.read()  # the first pictures are masked by what is in front
         try:
@@ -224,17 +240,39 @@ class Phone:
             link, eyes, hands, planner = None, SnapEyes(self._adb, ring, self.clock, self._withheld, size), \
                 AdbHands(self._adb, self._to_device), plan_adb
         else:
-            eyes, hands, planner = StreamEyes(link, ring, self.clock, self._withheld), PhoneBackend(link), plan_phone
+            eyes, hands, planner = (StreamEyes(link, ring, self.clock, self._withheld, adb=self._adb, max_size=size),
+                                    PhoneBackend(link), plan_phone)
         self._foreground, self._link, self._eyes = foreground, link, eyes
         self._touch = TouchWatch(self._adb, self.on_touch, self.engaged)
         self.port = InputPort(hands, self._guard, self.clock, planner=planner)
         eyes.start()
         foreground.start()
         self._touch.start()
+        if self._mirror is not None and self._mirror.serial != self._serial:  # the phone came back by another way
+            self._mirror.close()
+            self._mirror = None
         if self._mirror is None:
-            self._mirror = self._mirror_of(self._serial, size)
-        if isinstance(shown := self._mirror.show(), str):
+            self._mirror = self._mirror_of(self._serial, size, self._name(), self._corner())
+        if isinstance(shown := self._mirror.show(self._screen()), str):
             log.info("the phone mirror is not shown: %s", shown)
+        self._mirror_moved()
+
+    def _name(self) -> str:
+        """The phone's own name ("Ravi's S26 Ultra"), the mirror's title; TITLE when it has none or adb fails."""
+        try:
+            return self._adb.name() or TITLE
+        except AdbError as exc:
+            log.info("could not read the phone's name: %s", exc)
+            return TITLE
+
+    def _corner(self) -> float | None:
+        """The phone's screen corner radius as a share of its shorter side, the mirror's corner; None when it declares
+        none or adb fails."""
+        try:
+            return self._adb.corner()
+        except AdbError as exc:
+            log.info("could not read the phone's corners: %s", exc)
+            return None
 
     def _ended(self) -> bool:
         """A part of the channel that ran has ended: the link, or the finger watch (adb restarted, the phone plugged in
@@ -286,6 +324,14 @@ class Phone:
             device = Size(device.height, device.width)
         return int(x * device.width / frame.width), int(y * device.height / frame.height)
 
+    def _screen(self) -> Size | None:
+        """The phone frame's size: the newest picture's, else the link's first picture's, else (adb alone) the
+        device's, which has the same shape."""
+        frame = self._eyes.newest() if self._eyes is not None else None
+        if frame is not None:
+            return Size(frame.width, frame.height)
+        return self._link.size if self._link is not None else self._device
+
     def _caps(self) -> Caps:
         full = isinstance(self.port.backend, PhoneBackend)
         return Caps(video=self._eyes.video, gestures=full, unicode=full, touches=self._touch.alive)
@@ -332,6 +378,74 @@ class Phone:
         eyes.ring.pin(frame)
         self._shown = frame.seq
         return Look(frame, now)
+
+    def ui_controls(self, frame: Frame, now: PhoneNow | None = None, *, fresh: bool = False,
+                    timeout: float | None = None) -> tuple[PhoneControl, ...]:
+        """Interactive Android UI controls in `frame` pixels; empty when withheld, locked, or dump unavailable."""
+        if now is None:
+            now = self.now(self._since())
+        if hidden(now) or now.foreground.locked:
+            return ()
+        mono, seq, cached = self._ui
+        now_m = time.monotonic()
+        if not fresh and seq == frame.seq and now_m - mono < 2.0:
+            return cached
+        if not fresh and now_m < self._ui_backoff:
+            return ()
+        raw = self._adb.ui_dump() if timeout is None else self._adb.ui_dump(timeout=timeout)
+        if raw is None:
+            self._ui_backoff = time.monotonic() + 10.0  # do not stall observe turns if uiautomator hangs on this app
+            return ()
+        items = parse_ui(raw, Size(frame.width, frame.height), self._device) if raw else ()
+        self._ui = (time.monotonic(), frame.seq, items)
+        return items
+
+    def listed(self, frame: Frame, now: PhoneNow) -> list[str]:
+        """Readable `controls` lines for `observe_phone`, matching the laptop's format. Uses a tight budget and skips
+        re-dumping when `frame` is unchanged so observe stays fast."""
+        items = self.ui_controls(frame, now, fresh=frame.changed, timeout=UI_LOOK_TIMEOUT_S)
+        if not items:
+            return []
+        out = []
+        for c, k in ui_listing(items):
+            mx, my = c.middle
+            out.append(f'{c.role} {quote(c.name)}{f"#{k}" if k else ""} at {mx} {my}'
+                       + (f" ({', '.join(c.states)})" if c.states else ""))
+        if len(items) > len(out):
+            out.append("(more not listed)")
+        return out
+
+    def place(self, commands: list, frame: Frame) -> list:
+        """Resolve `click @"Name"` / `click @"Name"#N` on the phone against fresh UI controls."""
+        named = [c for c in commands if isinstance(c, Command) and "control" in c.args]
+        if not named:
+            return commands
+        now = self.now(self._since())
+        if hidden(now) or now.foreground.locked:
+            why = hidden(now) or LOCKED
+            return [Rejected(c.raw, why, c.index) if isinstance(c, Command) and "control" in c.args else c
+                    for c in commands]
+        items = self.ui_controls(frame, now, fresh=True)
+        out = []
+        for c in commands:
+            if not (isinstance(c, Command) and "control" in c.args):
+                out.append(c)
+                continue
+            control, why = ui_pick(items, c.args["control"], c.args["nth"])
+            if control is None:
+                out.append(Rejected(c.raw, why, c.index))
+                continue
+            mx, my = control.middle
+            placed = Command("click", {"x": mx, "y": my, "button": "left", "count": 1, "target": control.name},
+                             c.raw, c.index, source=c.raw)
+            placed.raw = format_command(placed)
+            out.append(placed)
+        return out
+
+    def password_focused(self) -> bool:
+        """True when the cached phone UI tree shows focus in a password field (never runs adb on the guard path)."""
+        mono, _, cached = self._ui
+        return time.monotonic() - mono < 5.0 and ui_password_focused(cached)
 
     def _grey(self, frame: Frame, why: str) -> Frame:
         size = Size(frame.width, frame.height)
@@ -393,6 +507,25 @@ class Phone:
             return UNLINKED.reason
         return "" if touch.alive else NO_TOUCHSCREEN if touch.node is None else WATCH_ENDED
 
+    def mirror_label(self) -> tuple[str, Rect] | None:
+        """The phone's name and where it is drawn (global logical points, just above the mirror) while the mirror is
+        on screen; None when it is not. One Hyprland read while Do It's scrcpy runs, none otherwise. Any thread."""
+        mirror = self._mirror
+        win = mirror.window() if mirror is not None else None
+        self._tell_mirror(win.rect if win is not None and win.visible else None)  # a quit or a drag is seen here
+        return (mirror.title, name_band(win.rect)) if win is not None and win.visible else None
+
+    def _mirror_moved(self) -> None:
+        mirror = self._mirror
+        win = mirror.window() if mirror is not None else None
+        self._tell_mirror(win.rect if win is not None and win.visible else None)
+
+    def _tell_mirror(self, at: Rect | None) -> None:
+        """on_mirror, when the mirror is not where it was last told to be."""
+        if at != self._mirror_at:
+            self._mirror_at = at
+            self.on_mirror()
+
     def _mirrored(self, size: Size):
         """Phone frame pixels -> the global points of the mirror (a Mapping), showing the mirror first when it is not
         on screen; why not, as a string. Blocking."""
@@ -400,7 +533,9 @@ class Phone:
             return "there is no phone mirror"
         if (m := self._mirror.mapping(size)) is not None:
             return m
-        if isinstance(shown := self._mirror.show(), str):
+        shown = self._mirror.show(size)
+        self._mirror_moved()
+        if isinstance(shown, str):
             return shown
         return self._mirror.mapping(size) or "the phone mirror is not on screen"
 
@@ -410,7 +545,10 @@ class Phone:
           open "App"     apps.resolve over self.apps: several hits are listed and none opens; the target is refused by
                          apps.refusal before any adb call; Adb.launcher + Adb.start; waits (3 s) for it in front.
           transfer "p"   the user's file rules, then _transfer.plan / run; the note says where it went and how big.
+          transfer clipboard      the laptop's copied picture saved in ~/Pictures/Do It, then sent as transfer "p".
           home | back | recents   Adb.key; refused while the phone is locked or the app in front is unknown.
+          mirror on | off         Do It's own mirror shown, or its scrcpy child ended (never the user's scrcpy).
+          mirror left | center | right   the mirror shown and moved to that side of the screen (on_mirror is told).
         `open`, `home`, `back` and `recents` read the app in front after the last act and refuse on a locked phone or
         an unknown app; `alive` is read before every adb call that changes the phone. Marks the op's end, so the next
         act reads the app in front after it."""
@@ -423,14 +561,31 @@ class Phone:
         with self._act():
             if not alive():
                 return Done(error=STOPPED)
+            if cmd.verb == "transfer" and cmd.args.get("clipboard"):
+                saved = _transfer.from_clipboard(Path.home())
+                return Done(error=saved) if isinstance(saved, str) else self._transfer(str(saved), alive)
             if cmd.verb == "transfer":
                 return self._transfer(cmd.args["path"], alive)
             if cmd.verb == "open":
                 return self._open_app(cmd.args["app"], alive)
+            if cmd.verb == "mirror":
+                return self._mirror_line(cmd.args["on"], cmd.args.get("at"))
             if why := self._front(alive):
                 return Done(error=why)
             self._adb.key(cmd.verb)
             return Done(note=PRESSED[cmd.verb])
+
+    def _mirror_line(self, on: bool, at: str | None = None) -> Done:
+        mirror = self._mirror
+        if mirror is None:
+            return Done(error="there is no phone mirror")
+        if not on:
+            mirror.close()
+            self._tell_mirror(None)
+            return Done(note="the phone mirror is closed")
+        shown = mirror.show(self._screen()) if at is None else mirror.move(self._screen(), at)
+        self._mirror_moved()
+        return Done(error=shown) if isinstance(shown, str) else Done(note=MIRRORED[at])
 
     def _since(self) -> float | None:
         """Where a reading for the next phone act must begin: after the last act, and not before this batch came in."""
@@ -495,7 +650,7 @@ class Phone:
         for text in (said, str(local)):
             if hit := rules.text(text):
                 return broken(hit[0], f'"{hit[1][:60]}" is what it covers')
-        if what := secret_in(said):
+        if what := next(filter(None, map(secret_in, Path(said).parts)), None):  # a whole path reads as one long key
             return f"that path holds {what}: {NEVER_SECRET}"
         if any(part.startswith(".") for part in local.relative_to(home.resolve()).parts):
             return "Do It sends nothing from a hidden folder to the phone: settings and keys live there"
@@ -522,6 +677,7 @@ class Phone:
         mirror, self._mirror = self._mirror, None
         if mirror is not None:
             mirror.close()
+            self._tell_mirror(None)
         self._adb.close()
 
 
@@ -531,7 +687,7 @@ def hidden(now: PhoneNow) -> str:
     return r.why if r is not None and (r.hides or r.fence is Fence.UNKNOWN) else ""
 
 
-def desk_mirror(serial: str, max_size: int) -> Mirror:
+def desk_mirror(serial: str, max_size: int, title: str, corner: float | None) -> Mirror:
     """The mirror on this desktop: scrcpy as a tracked child, its window found and placed over Hyprland's IPC."""
     from ..linux import hyprland
 
@@ -544,7 +700,9 @@ def desk_mirror(serial: str, max_size: int) -> Mirror:
         return reply
 
     def spawn(argv: list[str]) -> subprocess.Popen:
-        return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        env = {**os.environ, "SDL_RENDER_VSYNC": "0"}
+        return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                env=env)
 
     return Mirror(serial, max_size, spawn=spawn, clients=lambda: hyprland.ask("j/clients"), dispatch=dispatch,
-                  monitors=lambda: hyprland.ask("j/monitors"))
+                  monitors=lambda: hyprland.ask("j/monitors"), title=title, corner=corner)

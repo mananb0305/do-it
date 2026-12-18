@@ -25,13 +25,15 @@ from typing import Callable, Iterator, Mapping, Sequence
 
 from PIL import Image, ImageDraw
 
-from ._adb import FOREGROUND_SCRIPT, MARK, PHONE_KEYS, SIZE_SCRIPT, Adb, Ran
+from ._adb import CORNER_SCRIPT, FOREGROUND_SCRIPT, MARK, NAME_SCRIPT, PHONE_KEYS, SIZE_SCRIPT, UI_DUMP_SCRIPT, Adb, Ran
 from ._link import LinkFailed, Picture
 from ._wire import DOWN, MOVE, UP, Key, Message, Paste, Scroll, Size, Text, Touch
 
 SERIAL = "R5CX00FAKE"
 MODEL = "SM-S948B"
+NAME = "Galaxy S26 Ultra"  # the name a Samsung phone gives itself until the user renames it
 DEVICE_SIZE = Size(1440, 3120)  # the S26 Ultra's panel
+CORNER_RADIUS = 108  # panel pixels: made up, the S26's own is not recorded
 SIZE = Size(720, 1560)  # the phone frame (what the model sees and taps in): the panel at half size
 SLOP = 12  # frame pixels a finger may move and still be a tap
 LAUNCHER = "com.sec.android.app.launcher"
@@ -108,6 +110,17 @@ def foreground_text(package: str, activity: str, locked: bool = False) -> str:
     """FOREGROUND_SCRIPT's output."""
     return (f"  topResumedActivity=ActivityRecord{{8c1f2a3 u0 {package}/{activity} t412}}\n{MARK}\n"
             f"    mShowingDream=false mDreamingLockscreen={'true' if locked else 'false'} mDreamingSleepToken=null\n")
+
+
+def corners_text(top: int = CORNER_RADIUS, bottom: int | None = None, size: Size = DEVICE_SIZE) -> str:
+    """CORNER_SCRIPT's output: InsetsState's line, each centre where RoundedCorners.createRoundedCorner puts it."""
+    bottom = top if bottom is None else bottom
+    w, h = size
+    corners = [("TopLeft", top, top, top), ("TopRight", top, w - top, top),
+               ("BottomRight", bottom, w - bottom, h - bottom), ("BottomLeft", bottom, bottom, h - bottom)]
+    return ("      mRoundedCorners=RoundedCorners{["
+            + ", ".join(f"RoundedCorner{{position={p}, radius={r}, center=Point({x if r else 0}, {y if r else 0})}}"
+                        for p, r, x, y in corners) + "]}\n")
 
 
 def size_text(size: Size = DEVICE_SIZE, orientation: int = 0) -> str:
@@ -202,9 +215,10 @@ class FakePhone:
     Thread safe: one lock; `changed` is notified on every screen change and tick."""
 
     def __init__(self, screens: Mapping[str, Screen] | None = None, start: str = "home", size: Size = SIZE,
-                 serial: str = SERIAL, model: str = MODEL, apps: Mapping[str, tuple[str, bool]] = APPS) -> None:
+                 serial: str = SERIAL, model: str = MODEL, apps: Mapping[str, tuple[str, bool]] = APPS,
+                 name: str = NAME) -> None:
         self.screens = dict(screens if screens is not None else reel_flow())
-        self.size, self.serial, self.model, self.apps = size, serial, model, dict(apps)
+        self.size, self.serial, self.model, self.apps, self.name = size, serial, model, dict(apps), name
         self.current, self.history = start, [start]
         self.state = "device"  # what `adb devices` says: device, unauthorized, offline, none
         self.locked = False
@@ -315,6 +329,28 @@ class FakePhone:
         s = self.screen
         return foreground_text(s.package, s.activity, self.locked)
 
+    def ui_xml(self) -> str:
+        """UI_DUMP_SCRIPT's XML for the current screen, scaled to device pixels."""
+        from html import escape
+
+        s = self.screen
+        sx, sy = DEVICE_SIZE.width / self.size.width, DEVICE_SIZE.height / self.size.height
+        nodes = []
+        for b in s.buttons:
+            x1, y1 = round(b.rect[0] * sx), round(b.rect[1] * sy)
+            x2, y2 = round((b.rect[0] + b.rect[2]) * sx), round((b.rect[1] + b.rect[3]) * sy)
+            cls = "android.widget.EditText" if "caption" in b.label.lower() else "android.widget.Button"
+            editable = "true" if "EditText" in cls else "false"
+            nodes.append(
+                f'<node class="{cls}" text="{escape(b.label)}" content-desc="" '
+                f'clickable="true" enabled="true" focusable="{editable}" focused="false" '
+                f'scrollable="false" password="false" checked="false" '
+                f'bounds="[{x1},{y1}][{x2},{y2}]" />'
+            )
+        return (f'<?xml version="1.0" encoding="UTF-8"?>'
+                f'<hierarchy rotation="0"><node bounds="[0,0][{DEVICE_SIZE.width},{DEVICE_SIZE.height}]">'
+                + "".join(nodes) + "</node></hierarchy>")
+
     def picture(self, mono: float = 0.0) -> Picture:
         """The current screen as a JPEG: a title, each button as a labelled box, the moving rect shaded by tick."""
         s, w, h = self.screen, self.size.width, self.size.height
@@ -347,7 +383,7 @@ class FakeLink:
     def __init__(self, phone: FakePhone | None = None, script: Sequence[Picture] = ()) -> None:
         self.phone, self.script = phone, list(script)
         self.sent: list[Message] = []
-        self._size: Size | None = None
+        self._size: Size | None = phone.size if phone is not None and not script else None  # as an opened ScrcpyLink
         self._closed = threading.Event()
 
     @property
@@ -530,8 +566,14 @@ class FakeAdb(Adb):
         return {
             "devices -l": lambda args: devices_text(p.serial, p.state, p.model),
             f"shell {FOREGROUND_SCRIPT}": lambda args: p.foreground(),
+            f"shell {UI_DUMP_SCRIPT}": lambda args: p.ui_xml(),
             f"shell {SIZE_SCRIPT}": size_text(),
+            f"shell {CORNER_SCRIPT}": corners_text(),
+            f"shell {NAME_SCRIPT}": lambda args: f"{p.name}\n{MARK}\n{p.name}\n{MARK}\n{p.model}\n",
             "shell getprop ro.product.model": f"{MODEL}\n",
+            "shell getprop ro.serialno": lambda args: f"{p.serial}\n",
+            "mdns services": "List of discovered mdns services\n",
+            "connect": lambda args: f"failed to connect to {args[-1]}\n",
             "scrcpy --list-apps": lambda args: list_apps_text(p.apps),
             "scrcpy --version": "scrcpy 5.1 <https://github.com/Genymobile/scrcpy>\n",
             "shell cmd package resolve-activity --brief": launcher,

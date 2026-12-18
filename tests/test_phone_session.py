@@ -14,12 +14,12 @@ from do_it import ink
 from do_it.config import Config
 from do_it.control import Cause, Interrupt, No, Phase, Source, Yes
 from do_it.phone import phone as phone_module
-from do_it.phone._adb import FOREGROUND_SCRIPT
-from do_it.commands import parse_line
+from do_it.phone._adb import CORNER_SCRIPT, FOREGROUND_SCRIPT, MARK, NAME_SCRIPT
+from do_it.commands import Command, Rejected, parse_line
 from do_it.phone._link import LinkFailed
 from do_it.phone._mirror import Mirror
 from do_it.phone._wire import DOWN, MOVE, UP, Touch
-from do_it.phone.fakes import Button, FakeAdb, FakeLink, FakePhone
+from do_it.phone.fakes import Button, FakeAdb, FakeLink, FakePhone, Screen, corners_text
 from do_it.safety.safeguard import StaleLook
 from do_it.safety.consequence import Where
 from do_it.server.session import Session
@@ -53,9 +53,9 @@ async def phoned(monkeypatch, tmp_path, enabled=True, consequences="ask", table=
         links.append(FakeLink(fp))
         return links[-1]
 
-    def mirror(serial, size):
-        return Mirror(serial, size, spawn=desk.spawn, clients=desk.clients, dispatch=desk.dispatch,
-                      monitors=desk.monitors)
+    def mirror(serial, size, title, corner):
+        return Mirror(serial, size, title=title, corner=corner, spawn=desk.spawn, clients=desk.clients,
+                      dispatch=desk.dispatch, monitors=desk.monitors)
 
     real = phone_module.Phone
     monkeypatch.setattr("do_it.phone.Phone", lambda cfg, **kw: real(cfg, adb=adb, link=opened, mirror=mirror, **kw))
@@ -129,6 +129,48 @@ def test_transfer_a_video_then_open_instagram_and_make_the_reel(monkeypatch, tmp
     asyncio.run(run())
 
 
+def test_a_dated_screenshot_goes_to_the_phone_and_a_file_named_like_a_key_never_does(monkeypatch, tmp_path):
+    async def run():
+        async with phoned(monkeypatch, tmp_path) as d:
+            home = tmp_path / "home"
+            shots = home / "Pictures" / "Screenshots"
+            shots.mkdir(parents=True)
+            (shots / "screenshot_2026-12-17_12-05-28.png").write_bytes(b"\x89PNG" + b"\0" * 60)
+            out = await act(d, f'transfer "{shots}/screenshot_2026-12-17_12-05-28.png"')
+            assert "(ok" in out[0] and "Movies/Do It/screenshot_2026-12-17_12-05-28.png" in out[0], out
+            key = "Kq7ZpL2mX9vR4tB8nW1cY6hD3fJ0sG5aE2uQ8iOk"
+            for folder, name in ((home / "Downloads", f"{key}.png"), (home / "Pictures" / key, "cat.png")):
+                folder.mkdir(parents=True)
+                (folder / name).write_bytes(b"\x89PNG")
+                out = await settled(act(d, f'transfer "{folder}/{name}"'))
+                assert "a key or token" in str(out), out
+            assert list(d.fp.files) == ["/sdcard/Movies/Do It/screenshot_2026-12-17_12-05-28.png"]
+    asyncio.run(run())
+
+
+def test_transfer_clipboard_saves_the_copied_picture_in_pictures_and_sends_that(monkeypatch, tmp_path):
+    picture = b"\x89PNG\r\n\x1a\n" + b"\1" * 100
+    copied: list[bytes | str] = [picture]
+    monkeypatch.setattr("do_it.phone._transfer.paste_png", lambda: copied[0])
+
+    async def run():
+        async with phoned(monkeypatch, tmp_path) as d:
+            out = await act(d, "transfer clipboard")
+            saved = list((tmp_path / "home" / "Pictures" / "Do It").iterdir())
+            assert len(saved) == 1 and saved[0].suffix == ".png" and saved[0].read_bytes() == picture, saved
+            assert "(ok" in out[0] and f"Movies/Do It/{saved[0].name}" in out[0], out
+            assert d.fp.files == {f"/sdcard/Movies/Do It/{saved[0].name}": len(picture)}
+            copied[0] = "the clipboard holds no picture"
+            out = await settled(act(d, "transfer clipboard"))
+            assert "the clipboard holds no picture" in str(out) and len(d.fp.files) == 1, out
+    asyncio.run(run())
+
+
+def test_transfer_clipboard_is_a_phone_line():
+    assert parse_line("transfer clipboard", on="phone") == Command("transfer", {"clipboard": True}, "transfer clipboard")
+    assert parse_line('transfer "clipboard"', on="phone").args == {"path": "clipboard"}, "quoted, it is a path"
+
+
 async def settled(work):
     """An act's results, or the error a stop or a takeover ends it with."""
     try:
@@ -162,6 +204,82 @@ def test_share_waits_for_the_users_yes_on_the_card_round_the_mirror(monkeypatch,
             out = await work
             assert out[0].endswith("(ok)"), out
             assert d.fp.taps == ["Share"] and d.fp.posted
+    asyncio.run(run())
+
+
+# ---------------------------------------------------------------------------------- a send in an open chat, by setting
+async def open_chat(d):
+    """WhatsApp on the phone with a chat open, its message box and its Send button, once a picture of it has come."""
+    seq = d.s.phone._eyes.newest().seq
+    d.fp.screens["chat"] = Screen("chat", "com.whatsapp", ".Conversation",
+                                  (Button("Type a message", (40, 1400, 520, 110)), Button("Send", (580, 1400, 110, 110), "sent")))
+    d.fp.screens["sent"] = Screen("sent", "com.whatsapp", ".Conversation", ())
+    d.fp.go("chat")
+    await until(lambda: d.s.phone._eyes.newest().seq > seq)
+
+
+async def send_in_open_chat(d, answer=None, words="Send it in the group that is open on my mobile."):
+    """The user asks for the send in their own words (in the app they open the request, not the tool call); the model
+    taps Send, labelled with the chat. `answer`: Yes or No for a card (No by default). Returns the result and the cards shown."""
+    await open_chat(d)
+    d.s.app = True
+    d.s.asked(time.monotonic(), words)
+    await look(d, settle=True)
+    x, y = d.fp.button("Send").center
+    work = asyncio.create_task(act(d, f'click {x} {y} "Send in Team chat"'))
+    cards = []
+    while not work.done():
+        if (b := d.canvas.bubble) and b.answerable and b not in cards:
+            cards.append(b)
+            d.s.authority.post((answer or No)(b.ticket))
+        await asyncio.sleep(0.01)
+    return await settled(work), cards
+
+
+@pytest.mark.parametrize("consequences", ["never", "ask", "said"])
+def test_with_checks_off_a_send_on_the_phone_goes_with_no_card_whatever_the_setting(monkeypatch, tmp_path, consequences):
+    async def run():
+        async with phoned(monkeypatch, tmp_path, consequences=consequences) as d:
+            d.s.safeguard.checks_off = True
+            out, cards = await send_in_open_chat(d)
+            assert out[0].endswith("(ok)") and not cards and d.fp.taps == ["Send"], out
+            assert all(v.bubble is None for v in d.canvas.views)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("words", ["Send it in the group that is open on my mobile.", "Send it on my phone.",
+                                   "Send this in WhatsApp on my phone, in the chat that is open."])
+def test_with_do_it_when_i_ask_a_send_the_user_asked_for_in_the_open_chat_goes_with_no_card(monkeypatch, tmp_path, reviewer,
+                                                                                            words):
+    async def run():
+        async with phoned(monkeypatch, tmp_path, consequences="said") as d:
+            out, cards = await send_in_open_chat(d, words=words)
+            assert out[0].endswith("(ok)") and not cards and d.fp.taps == ["Send"], out
+            assert any("the user asked for this send" in b.text() for b in reviewer.briefs)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("answer, sent", [(Yes, True), (No, False)])
+def test_with_ask_me_first_one_card_names_the_chat_and_its_answer_decides(monkeypatch, tmp_path, answer, sent):
+    async def run():
+        async with phoned(monkeypatch, tmp_path, consequences="ask") as d:
+            out, cards = await send_in_open_chat(d, answer)
+            (card,) = cards
+            assert card.text.startswith("Send this?") and '"Send in Team chat"' in card.text, card.text
+            assert "WhatsApp on the phone" in card.text, card.text
+            assert (d.fp.taps == ["Send"]) is sent and out[0].endswith("(ok)") is sent, out
+    asyncio.run(run())
+
+
+def test_with_test_mode_the_send_is_refused_with_the_words_that_say_what_to_change(monkeypatch, tmp_path):
+    from do_it.server.confirm import TEST_MODE
+
+    monkeypatch.setattr("do_it.server.confirm.TEST_SHOW_S", 0.3)
+
+    async def run():
+        async with phoned(monkeypatch, tmp_path, consequences="never") as d:
+            out, cards = await send_in_open_chat(d)
+            assert out[0].endswith(f"(denied: {TEST_MODE})") and not cards and not d.fp.taps, out
     asyncio.run(run())
 
 
@@ -203,6 +321,38 @@ def test_a_finger_on_the_phone_takes_over_only_while_do_it_is_acting_there(monke
             d.fp.finger()
             await asyncio.sleep(0.3)
             assert d.s.authority.state.phase is not Phase.PAUSED
+    asyncio.run(run())
+
+
+def test_the_laptops_mouse_pausing_a_phone_batch_is_named_and_is_not_a_finger(monkeypatch, tmp_path, caplog):
+    """Live, the laptop's mouse paused a phone batch and the model, told only "interrupted", told the user their finger
+    was on the phone."""
+    async def run():
+        async with phoned(monkeypatch, tmp_path) as d:
+            await until(lambda: d.fp.watchers)
+            work = asyncio.create_task(act(d, "wait 3000"))
+            await until(lambda: d.s.phone.engaged())
+            with caplog.at_level("INFO", logger="do_it.phone._watch"):
+                d.s.authority.interrupt(Cause(Interrupt.TAKEOVER, Source.MOUSE))
+                out = str(await settled(work))
+            assert out == "interrupted: the mouse", out
+            assert not [r for r in caplog.records if r.name == "do_it.phone._watch"], "the phone saw no finger"
+    asyncio.run(run())
+
+
+def test_a_finger_on_the_phone_mid_batch_is_named_and_logged_once_with_what_the_touchscreen_said(monkeypatch, tmp_path,
+                                                                                                 caplog):
+    async def run():
+        async with phoned(monkeypatch, tmp_path) as d:
+            await until(lambda: d.fp.watchers)
+            work = asyncio.create_task(act(d, "wait 3000"))
+            await until(lambda: d.s.phone.engaged())
+            with caplog.at_level("INFO", logger="do_it.phone._watch"):
+                d.fp.finger()
+                out = str(await settled(work))
+            assert out == "interrupted: your finger on the phone", out
+            said = [r.getMessage() for r in caplog.records if r.name == "do_it.phone._watch"]
+            assert len(said) == 1 and "/dev/input/event4" in said[0] and "ABS_MT_TRACKING_ID" in said[0], said
     asyncio.run(run())
 
 
@@ -366,16 +516,35 @@ def test_every_tap_and_drag_on_the_phone_says_what_it_touches(monkeypatch, tmp_p
     asyncio.run(run())
 
 
+# ---------------------------------------------------------------------------------------------------------- scrolling
+@pytest.mark.parametrize("degraded", [False, True])
+def test_scroll_on_the_phone_is_a_swipe_of_that_length_against_the_content(monkeypatch, tmp_path, degraded):
+    async def run():
+        async with phoned(monkeypatch, tmp_path, degraded=degraded) as d:
+            await look(d, settle=True)
+            out = await act(d, "scroll 370 800 0 600", "scroll 370 800 0 -500", "scroll 370 1000 0 1200")
+            assert all(r.endswith("(ok)") for r in out), out
+            down, up, far = d.fp.swipes
+            assert down == ((370, 800), (370, 200)), "scrolling down moves the finger up by DY"
+            assert up == ((370, 800), (370, 1300)), "scrolling up moves it down"
+            assert far == ((370, 1000), (370, 0)), "a swipe longer than the screen stops at its edge"
+            assert d.fp.taps == []
+    asyncio.run(run())
+
+
 # ----------------------------------------------------------------------------------------------------------- typing
-def test_hindi_and_emoji_go_as_a_paste_and_ascii_as_keys(monkeypatch, tmp_path):
+def test_each_typed_text_lands_whole_in_one_paste_whatever_its_language(monkeypatch, tmp_path):
+    """Keys typed one by one reach the field over seconds through the phone's keyboard, so a look after the act saw
+    half a reply, and typing the missing tail again doubled it. One paste lands all of it at once."""
     async def run():
         async with phoned(monkeypatch, tmp_path) as d:
             d.fp.go("share")
             await look(d, settle=True)
             x, y = d.fp.button("Write a caption").center
-            out = await act(d, f'click {x} {y} "Write a caption"', 'type "गोवा 🌴"', 'type "goa"')
+            reply = "Sure, I'll add you to the three projects today. I'll let you know once it's done."
+            out = await act(d, f'click {x} {y} "Write a caption"', 'type "गोवा 🌴"', f'type "{reply}"')
             assert all(r.endswith("(ok)") for r in out), out
-            assert d.fp.pastes == ["गोवा 🌴"] and d.fp.texts == ["goa"]
+            assert d.fp.pastes == ["गोवा 🌴", reply] and d.fp.texts == []
     asyncio.run(run())
 
 
@@ -515,6 +684,114 @@ def test_the_mirror_is_a_protected_app_only_while_a_phone_is_enabled(monkeypatch
     assert "scrcpy" not in off and "scrcpy" not in DEFAULT_PROTECTED_APPS and set(DEFAULT_PROTECTED_APPS) <= set(off)
 
 
+@pytest.mark.parametrize("degraded", [False, True])
+def test_the_mirror_takes_the_phones_shape_not_its_tiled_windows(monkeypatch, tmp_path, degraded):
+    async def run():
+        async with phoned(monkeypatch, tmp_path, linked=False, degraded=degraded) as d:
+            d.desk.window_size = (770, 840)
+            await look(d)
+            assert 'hl.dsp.window.resize({ x = 349, y = 756, "exact", window = "address:0xmirror" })' \
+                in d.desk.dispatched, d.desk.dispatched
+    asyncio.run(run())
+
+
+def test_the_mirror_is_titled_with_the_phones_name_read_once(monkeypatch, tmp_path):
+    async def run():
+        async with phoned(monkeypatch, tmp_path) as d:
+            await look(d)
+            assert f"--window-title={d.fp.name}" in d.desk.spawned[0], d.desk.spawned
+            assert d.adb.calls.count(f"shell {NAME_SCRIPT}") == 1
+    asyncio.run(run())
+
+
+
+def test_the_mirror_has_the_phones_own_corner_read_once(monkeypatch, tmp_path):
+    async def run():
+        tight = {f"shell {CORNER_SCRIPT}": corners_text(29)}  # 29 of the panel's 1440: 7 of the mirror's 349
+        async with phoned(monkeypatch, tmp_path, table=tight) as d:
+            await look(d)
+            assert 'hl.dsp.window.set_prop({ prop = "rounding", value = 7, window = "address:0xmirror" })' \
+                in d.desk.dispatched, d.desk.dispatched
+            assert d.adb.calls.count(f"shell {CORNER_SCRIPT}") == 1
+    asyncio.run(run())
+
+def test_a_phone_with_no_name_titles_its_mirror_do_it_phone(monkeypatch, tmp_path):
+    async def run():
+        nameless = {f"shell {NAME_SCRIPT}": f"null\n{MARK}\nnull\n{MARK}\n\n"}
+        async with phoned(monkeypatch, tmp_path, table=nameless) as d:
+            assert "--window-title=Do It phone" in d.desk.spawned[0], d.desk.spawned
+    asyncio.run(run())
+
+
+def test_mirror_off_and_on_are_phone_lines():
+    assert parse_line("mirror off") is None, "the laptop has no mirror line"
+    assert parse_line("mirror off", on="phone") == Command("mirror", {"on": False}, "mirror off")
+    assert parse_line("mirror on", on="phone") == Command("mirror", {"on": True}, "mirror on")
+    assert isinstance(parse_line("mirror sideways", on="phone"), Rejected)
+    assert parse_line("Mirror the screen to the TV", on="phone") is None, "prose"
+
+
+def test_the_mirror_moves_to_the_left_the_middle_or_the_right_by_a_phone_line():
+    for said, side in (("left", "left"), ("center", "center"), ("centre", "center"), ("middle", "center"),
+                       ("right", "right")):
+        assert parse_line(f"mirror {said}", on="phone") == Command("mirror", {"on": True, "at": side},
+                                                                   f"mirror {said}")
+    assert parse_line("mirror center") is None, "the laptop has no mirror line"
+
+
+def test_bring_the_phone_to_the_middle_moves_the_mirror_and_its_name_follows(monkeypatch, tmp_path):
+    async def run():
+        async with phoned(monkeypatch, tmp_path) as d:
+            told = []
+            d.s.phone.on_mirror = lambda: told.append(d.s.phone.mirror_label())
+            d.desk.follow = True
+            out = await act(d, "mirror center")
+            assert out == ["mirror center (ok: the phone mirror is in the middle of the screen)"], out
+            name, (x, y, w, h) = d.s.phone.mirror_label()
+            assert x + w / 2 == pytest.approx(960.0, abs=1) and told and told[-1] == (name, (x, y, w, h))
+            out = await act(d, "mirror left")
+            assert out == ["mirror left (ok: the phone mirror is at the left of the screen)"], out
+            assert d.s.phone.mirror_label()[1][0] == pytest.approx(8.0, abs=1)
+            assert not touches(d) and d.fp.pressed == [] and len(d.desk.children) == 1
+    asyncio.run(run())
+
+
+def test_do_it_closes_and_shows_again_only_its_own_mirror_when_asked(monkeypatch, tmp_path):
+    async def run():
+        async with phoned(monkeypatch, tmp_path) as d:
+            ours = d.desk.children[0]
+            out = await act(d, "mirror off")
+            assert out == ["mirror off (ok: the phone mirror is closed)"], out
+            assert ours.poll() is not None and ours.waited
+            assert d.desk.others[0]["pid"] == 1234, "the user's own scrcpy is left alone"
+            out = await act(d, "mirror on")
+            assert out == ["mirror on (ok: the phone mirror is shown)"], out
+            assert len(d.desk.children) == 2 and d.desk.children[1].poll() is None
+            assert not touches(d) and d.fp.pressed == []
+    asyncio.run(run())
+
+
+def test_the_mirrors_label_is_the_phones_name_above_it_while_it_is_shown(monkeypatch, tmp_path):
+    async def run():
+        async with phoned(monkeypatch, tmp_path) as d:
+            assert d.s.phone.mirror_label() == ("Galaxy S26 Ultra", (700.0, 200.0 - 6 - 28, 360.0, 28.0))
+            await act(d, "mirror off")
+            assert d.s.phone.mirror_label() is None
+            await act(d, "mirror on")
+            assert d.s.phone.mirror_label() is not None
+            d.desk.children[-1].kill()  # the user quit scrcpy
+            assert d.s.phone.mirror_label() is None
+    asyncio.run(run())
+
+
+def test_mirror_off_works_while_the_finger_watch_is_dead(monkeypatch, tmp_path):
+    async def run():
+        async with phoned(monkeypatch, tmp_path, table={"shell getevent -pl": NO_TOUCHSCREEN}) as d:
+            out = await act(d, "mirror off")
+            assert out == ["mirror off (ok: the phone mirror is closed)"], out
+    asyncio.run(run())
+
+
 def test_the_laptops_pictures_hide_the_mirror_while_a_phone_is_enabled(monkeypatch, tmp_path):
     stack = [{"class": "firefox", "at": [0, 0], "size": [128, 96]}, {"class": "scrcpy", "at": [80, 10], "size": [40, 80]}]
 
@@ -523,7 +800,7 @@ def test_the_laptops_pictures_hide_the_mirror_while_a_phone_is_enabled(monkeypat
             d.s.stacked = lambda: stack
             return d.s.frame_mask(time.monotonic(), 128, 96)
 
-    assert (80, 10, 41, 81) in asyncio.run(masks(True, "on"))
+    assert (80, 10 - 34, 41, 81 + 34) in asyncio.run(masks(True, "on")), "the mirror and its name above it"
     assert asyncio.run(masks(False, "off")) == ()
 
 
@@ -557,6 +834,7 @@ def test_the_mcp_tools_name_the_phone_only_when_it_is_enabled(monkeypatch):
     for name in ("do_it_observe", "do_it_act"):
         assert "on" not in off[name].parameters["properties"] and "phone" not in off[name].description
         assert on[name].parameters["properties"]["on"]["enum"] == ["laptop", "phone"]
+    assert "mirror off" in on["do_it_act"].description
     for name in off.keys() - {"do_it_observe", "do_it_act"}:
         assert off[name].parameters == on[name].parameters and off[name].description == on[name].description
 

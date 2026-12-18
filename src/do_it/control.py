@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import enum
+import re
 import threading
 import time
 from dataclasses import dataclass, field, replace
@@ -175,8 +176,18 @@ REFUSALS: Mapping[Phase, str] = {
     P.STOPPED: "the user stopped this task",
 }
 DEAF = "the keyboard watcher died, so Esc twice could not stop the agent: restart the app"
-SPOKE = ("the user said something instead of answering, so this is a no: read what they said, and ask again if the act "
-         "is still wanted (words never count as a yes)")
+SPOKE = ("the user spoke while the card was up, and it was not a plain yes, so it ended as no. Read their words: if they "
+         "still want the act, run it once more so a new card comes up, and tell them in one short line to say yes or press "
+         "Yes on it")
+# A spoken answer to a card (the user's choice: a yes from a video or someone nearby could send): only words that are
+# all yes, at least one of them a yes word. "Yes, send it" is one; "yes, but change the text" is words for the model.
+YES_WORDS = frozenset({"yes", "yeah", "yep", "yup", "haan", "han", "ha"})
+WITH_YES = YES_WORDS | {"please", "send", "post", "share", "do", "it", "go", "ahead", "ji"}
+
+
+def plain_yes(text: str) -> bool:
+    words = re.findall(r"[a-z]+", text.lower())
+    return len(words) <= 5 and bool(YES_WORDS.intersection(words)) and WITH_YES.issuperset(words)
 TALKING = "the user pressed the talk key to say something: wait for what they say"
 
 Table = dict[tuple[Phase, type | Interrupt], Edge]
@@ -236,6 +247,7 @@ class Snapshot:
     paused_mono: float = float("-inf")  # when the pause now in force began
     granted_mono: float = float("-inf")  # when the hands were last given to a batch
     cut_epoch: int = -1  # the lease the user's words ended, if the last end of one was theirs
+    held_mono: float = float("-inf")  # when the card now up was put up
 
 
 def refusal(s: Snapshot) -> str | None:
@@ -316,21 +328,30 @@ class Authority:
         self._notify(t)
         return t
 
-    def steer(self, started_mono: float) -> bool:
+    def steer(self, started_mono: float, text: str = "") -> bool:
         """The user spoke while a request is open: Asked, so a pause or a stop lifts, and a question waiting for
-        them is answered no. A batch that is acting is cut, its lease ended and what it holds let go, when the words
-        came after it was granted: True. Not for words said before the user took over, which the pause outranks.
+        them is answered: yes when the words, begun after it came up, are a plain yes and it can be answered, else no.
+        A batch that is acting is cut, its lease ended and what it holds let go, when the words came after it was
+        granted: True. Not for words said before the user took over, which the pause outranks.
         Decided with the post, under the lock, so a Grant cannot land in between."""
+        yes = plain_yes(text)
         with self._lock:
             s = self._s
-            if s.phase is Phase.ACTING and started_mono < s.granted_mono \
+            if yes and s.phase is Phase.CONFIRMING and s.ticket and s.ticket.accept and started_mono >= s.held_mono:
+                answered = self._apply(Yes(s.ticket.id))
+            elif s.phase is Phase.ACTING and started_mono < s.granted_mono \
                     or s.phase is Phase.PAUSED and started_mono < s.paused_mono:
                 return False
-            declined = self._decline()
-            t = self._apply(Asked(started_mono))
-            cut = s.phase is Phase.ACTING and t.after.phase is not Phase.ACTING
-            if cut:
-                self._s = replace(self._s, cut_epoch=s.epoch)
+            else:
+                answered = None
+                declined = self._decline()
+                t = self._apply(Asked(started_mono))
+                cut = s.phase is Phase.ACTING and t.after.phase is not Phase.ACTING
+                if cut:
+                    self._s = replace(self._s, cut_epoch=s.epoch)
+        if answered:
+            self._notify(answered)
+            return False
         if cut:
             self._hands.release_held(True)  # a button goes up where it went down, as after a stop
         if declined:
@@ -363,7 +384,7 @@ class Authority:
         if isinstance(ev, Asked):
             after = replace(after, asked_mono=time.monotonic())
         elif isinstance(ev, Hold):
-            after = replace(after, ticket=replace(ev.ticket, id=after.epoch))
+            after = replace(after, ticket=replace(ev.ticket, id=after.epoch), held_mono=time.monotonic())
         elif isinstance(ev, Vouch):
             after = replace(after, ticket=replace(s.ticket, accept=True, checking=False))
         elif s.phase is Phase.CONFIRMING:

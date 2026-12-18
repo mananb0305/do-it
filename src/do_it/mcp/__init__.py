@@ -27,10 +27,13 @@ OBSERVE_ON = """
 ACT_ON = """
         With on="phone" the lines run on the user's Android phone, in the phone picture's pixels: click is a tap, scroll
         X Y DX DY a swipe, hold mouse, wait and release mouse a long press, drag a slow drag, type any language and emoji.
-        Every click and drag there says what it touches: click X Y "Share".
+        Every click and drag there says what it touches: click X Y "Share". press ctrl+a then press backspace clears
+        the text field being typed in.
         Phone-only lines: home | back | recents | open "App" (by its name on the phone; several matches are listed and none
-        opens) | transfer "path" (a laptop file into the phone's gallery, in Movies/Do It). focus and reflex are laptop
-        only. Drawing lines draw on the phone's mirror window. One call is one device; the result is the phone's screen."""
+        opens) | transfer "path" (a laptop file into the phone's gallery, in Movies/Do It) | transfer clipboard (the
+        picture copied on the laptop, the same way) | mirror off | mirror on (close Do It's mirror window of the phone on
+        the laptop, or show it again) | mirror left | mirror center | mirror right (move that window to that side of
+        the laptop's screen). focus and reflex are laptop only. Drawing lines draw on the phone's mirror window. One call is one device; the result is the phone's screen."""
 
 
 class LocalHTTP(FastMCP):
@@ -195,7 +198,10 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         workspace keys. Neither works on a protected app, and open never starts a terminal.
         Say what a click or drag hits, e.g. click 640 410 "Send": in a mail, chat, checkout or feed window one without
         it is refused. In mail, chat and checkout windows click each field instead of tabbing to it. Held keys and hold mouse are judged like the click or key they make. Acts that send, delete,
-        pay or post stop at their target and wait for the user's yes on the screen; nothing you can call answers for them, and no answer in time is a no. The result says why.
+        pay or post go as the user's Risky acts setting says: they wait for the user's Yes on a card on the screen, go when the
+        user's own words asked for this send, or are never done (test mode). Nothing you can call answers a card, and no
+        answer in time is a no. The result says why. Label a send by where it goes, e.g. click 640 410 "Send in Team chat":
+        the card shows the label.
         Drawing lines show the user something and never act: point X Y "label" | circle X Y R |
         arrow X1 Y1 X2 Y2 | highlight X Y W H | text "large text" | color NAME|#rrggbb (for what is drawn next) |
         clear.

@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator, Protocol
 
-from ._adb import STATE_TIMEOUT_S, Adb, AdbError, Child, reap
+from ._adb import STATE_TIMEOUT_S, WIFI_BIT_RATE, Adb, AdbError, Child, reap
 from ._wire import PROTOCOL, Message, Size, ack_sequence, device_message_length, encode, server_args
 
 log = logging.getLogger(__name__)
@@ -142,9 +142,10 @@ class ScrcpyLink:
         if pushed != jar.stat().st_size:
             adb.push(jar, REMOTE_JAR)
         scid = random.getrandbits(31)
+        wifi = {"bit_rate": WIFI_BIT_RATE} if adb.wifi else {}  # over USB, server_args' own rate
         self._port = adb.forward(SOCKET.format(scid=scid))
         self._server = adb.spawn_shell(f"CLASSPATH={REMOTE_JAR} app_process / {SERVER} "
-                                       + " ".join(server_args(scid, max_size)))
+                                       + " ".join(server_args(scid, max_size, **wifi)))
         self._pump(self._log_server)
         deadline = time.monotonic() + OPEN_TIMEOUT_S
         self._video = self._connect(deadline)

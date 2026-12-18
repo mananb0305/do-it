@@ -30,10 +30,12 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gio, GLib  # noqa: E402
 
 from ... import ink  # noqa: E402
+from ...capture.feed import RawFrame  # noqa: E402
 from ...config import load_config  # noqa: E402
 from ...control import Cause, Interrupt, Source  # noqa: E402
 from ... import news  # noqa: E402
 from ...island import Look  # noqa: E402
+from ...island.motion import Rect  # noqa: E402
 from ...safety.user_rules import UserRules, compile_rules  # noqa: E402
 from . import AUDIO_RATE, Failed, Heard, OnEvent, Runner, Said, Voice  # noqa: E402
 from .desk import Hypr, active_window, give_back_focus, island_screen  # noqa: E402,F401
@@ -43,6 +45,7 @@ from .conversation import spoken_error  # noqa: E402
 from .tray import Tray  # noqa: E402
 from .island import Intents, Island  # noqa: E402
 from .tag import HostSource, TagLayer  # noqa: E402
+from . import phone_name  # noqa: E402
 from ...ink import tag as name_tag  # noqa: E402
 from .onboarding import OnboardingWindow  # noqa: E402
 from .panel import PanelWindow  # noqa: E402
@@ -55,6 +58,7 @@ FACTS_MS = 100  # how often the island reads the session's live numbers while a 
 ACTIONS = ("talk-start", "talk-stop", "talk-toggle", "toggle-panel", "settings", "stop", "confirm", "quit")
 STARTERS = ("talk-start", "toggle-panel")  # actions that make sense when the app is not running yet
 TAP_S = 0.3
+FOLLOW_S = 30.0  # words this soon after Do It answered are heard however they read: the user reads the answer first
 
 
 @dataclass(eq=False)
@@ -265,6 +269,7 @@ class RealBackends:
         self.chimes: Chimes | None = None  # the app's sounds, which the hands-free mic must not take for the user
         self.hands_free = False
         self._echo_checked = float("-inf")
+        self.loose = False  # the last words were kept only as following an answer: the next must read as a request
 
     def voice(self, mode: str) -> Voice:
         from .voice import LiveMic, PushToTalk, make_hearing, make_transcriber
@@ -329,10 +334,17 @@ class RealBackends:
         from .listening import heed
 
         runner = self.runners.get(self.settings.mode)
-        kept, why = heed(text, steering=bool(runner and runner.busy), language=self.settings.speech_language,
-                         named=self.settings.wake_word)
+        busy = bool(runner and runner.busy)
+        answered = getattr(runner, "last", None)  # ClaudeRunner: when its last request ended
+        following = not self.loose and answered is not None and time.time() - answered < FOLLOW_S
+        kept, why = heed(text, steering=busy, language=self.settings.speech_language, named=self.settings.wake_word,
+                         following=following)
         if kept is None:
             log.info("ignored what was heard, as %s: %r", why, text)
+        elif why:
+            log.info("heard what does not read as a request, as %s: %r", why, text)
+        if kept is not None and not busy:
+            self.loose = bool(why)
         return kept
 
     def muted(self) -> bool:
@@ -494,7 +506,7 @@ class DoItApp(Adw.Application):
                 log.warning("Hyprland IPC not reachable; the island goes on the first monitor")
         self.island = Island(layer_shell(), Intents(stop=lambda: self.activate_action("stop", None),
                                                     answer=self.answer_card, details=lambda: self.panel.present()),
-                             screen=lambda: island_screen(self.hypr))
+                             screen=lambda: island_screen(self.hypr), backdrop=self.backdrop)
         self.island.on_look = self.looked
         layer = InkLayer(layer_shell())
         layer.on_answer = self.answered
@@ -503,6 +515,7 @@ class DoItApp(Adw.Application):
         log.info("ink: %s", layer.mode)
         self.ink = ink.Ink(layer, window=lambda: active_window(self.hypr))
         self.tag = TagLayer(layer_shell(), self.tag_source)
+        self.phone_name = phone_name.PhoneNameLayer(layer_shell(), self.phone_name_source, lambda: self.island.glass)
         if self._make_tray:
             self.tray = self._make_tray(lambda name: GLib.idle_add(self._from_tray, name))
             self.tray.start()
@@ -542,6 +555,21 @@ class DoItApp(Adw.Application):
         if self._tag_eyes is None or self._tag_eyes[0] is not session:
             self._tag_eyes = (session, HostSource(session))
         return self._tag_eyes[1]
+
+    def backdrop(self) -> tuple[RawFrame, Rect] | None:
+        """The screen as last captured and the monitor it shows, once there is a capture: what the island's glass is
+        picked from."""
+        capture = getattr(self._session(), "capture", None)
+        frame = capture.feed.latest() if capture is not None else None
+        if frame is None:
+            return None
+        d = capture.display
+        return frame, Rect(d.x, d.y, d.width_pt, d.height_pt)
+
+    def phone_name_source(self) -> phone_name.HostSource | None:
+        """What the phone's name over its mirror reads, once the brains exist."""
+        session = getattr(getattr(self._backends, "host", None), "session", None)
+        return phone_name.HostSource(session) if session is not None else None
 
     def _from_tray(self, name: str) -> bool:
         self.activate_action(name, None)

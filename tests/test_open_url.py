@@ -4,7 +4,7 @@ desk and the dispatcher are faked."""
 import asyncio
 
 import pytest
-from test_launch import Desk, entries, window  # noqa: F401  (entries is a fixture)
+from test_launch import RAISE, Desk, entries, window  # noqa: F401  (entries is a fixture)
 
 from do_it.commands import Command, Rejected, parse_line
 from do_it.linux.launch import Apps, browser_kind, browser_window
@@ -64,7 +64,7 @@ def test_chromium_gets_the_address_on_its_own_command_line_and_is_raised(entries
     out = opened(a)
     assert out.error is None and "new tab" in out.note
     assert started == [["chromium", URL]]
-    assert desk.dispatched == [["hyprctl", "dispatch", "focuswindow", "address:0xeee"]]
+    assert desk.dispatched == [RAISE("0xeee")]
     assert desk.spawned == []  # no gtk-launch, no hyprctl exec: nothing typed or run through a shell
 
 

@@ -24,6 +24,7 @@ from .aim import Aim
 from .confirm import NO_OVERLAY, anchor_of, moved
 
 LOOK_AGAIN_S = 2.5  # how long to wait for a frame taken after the yes, when none can be taken at once
+CUT = " (cut: the user said something)"  # after a line the user's words cut before it ran
 
 
 def target(cmd, frame):
@@ -324,7 +325,7 @@ class WireSink:
         lease = self.hands.lease
         alive = (lambda: lease.alive) if lease is not None else (lambda: True)
         if "url" in cmd.args:
-            out = await s.apps.open_url(cmd.args["url"], live=self.live)
+            out = await s.apps.open_url(cmd.args["url"], live=self.live, alive=alive)
             return ExecResult(cmd, posted_t=s.clock.now(), error=out.error, note=out.note)
         method = s.apps.open if cmd.verb == "open" else s.apps.focus
         out = await method(cmd.args["app"], live=self.live, alive=alive)
@@ -590,7 +591,7 @@ class SessionBrain(Brain):
 
     def cut_note(self) -> str:
         """Which lines of the batch ran and which were cut, for the model; the first of those may have run in part."""
-        ran = list(self.confirmed)
+        ran = [line for line in self.confirmed if not line.endswith(CUT)]  # raw() may have listed the cut ones already
         return f"Ran: {'; '.join(ran) or 'nothing'}. Cut: {'; '.join(self.batch_lines[len(ran):]) or 'nothing'}."
 
     async def raw(self, lines, received=None):
@@ -612,7 +613,7 @@ class SessionBrain(Brain):
                     commands.append(await asyncio.to_thread(self.standing_order, line))
                 except ValueError as exc:
                     commands.append(Rejected(line, str(exc)))
-        commands = await self.executor.s.place(commands, frame)  # click @"Name": found now, then a click like any
+        commands = await self.executor.s.place(commands, frame, on=self.executor.on)  # click @"Name": found now, then a click like any
         bad = [
             f"{line!r}: {c.reason if isinstance(c, Rejected) else 'not a command'}"
             for c, line in zip(commands, lines)
@@ -620,6 +621,11 @@ class SessionBrain(Brain):
         ]
         if bad:
             raise ValueError("invalid command batch, nothing was run: " + "; ".join(bad))
+        self.executor.s.placed_near = next(
+            ((c.args.get("x2", c.args.get("x")), c.args.get("y2", c.args.get("y")))
+             for c in reversed(commands) if c.verb in POINTER and ("x" in c.args or "x2" in c.args)),
+            None,
+        )
         self.task = "Direct commands"
         self.batch_lines = list(lines)
         self.executor.aim.seen(self.executor.s)
@@ -658,7 +664,7 @@ class SessionBrain(Brain):
                 break
             if self.interrupted.is_set() or self.timings[-1].extra["verdict"] == "deny":
                 if self.cut():
-                    self.confirmed += [f"{c.as_written} (cut: the user said something)" for c in commands[len(self.confirmed):]]
+                    self.confirmed += [c.as_written + CUT for c in commands[len(self.confirmed):]]
                 break
         stamp("act", mode=self.executor.s.mode, received_mono=mono(received), frame_seq=frame.seq,
               frame_mono=mono(frame.t), commands=stamped)

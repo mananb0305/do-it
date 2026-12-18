@@ -23,7 +23,7 @@ from ..server.aim import ACTS, CLICKS, Aim
 from ..server.confirm import anchor_of, moved
 from ..server.dispatch import WireGate, WireSink
 from ._adb import AdbError, Unavailable
-from ._hands import plan_phone
+from ._hands import plan_phone, swiped
 from ._link import LinkFailed
 from ._wire import Size
 from .phone import HANDS, OPS
@@ -142,8 +142,14 @@ class PhoneGate(WireGate):
     def where(self, point):
         return self.phone.now(self.since()).where()
 
+    def allow(self, cmd, frame, v, where=None):
+        """A scroll on the phone is a finger's swipe (_hands.swiped), so it is cleared as that drag, not as a wheel."""
+        return super().allow(swiped(cmd) if cmd.verb == "scroll" else cmd, frame, v, where)
+
     def read_control(self, cmd, frame):
-        return Control()  # no accessibility on the phone, and the mirror's point on the laptop names no button
+        if cmd.verb in ("click", "double"):
+            return Control(name=cmd.args.get("target", ""))
+        return Control(password=self.phone.password_focused())
 
     async def pointer(self):
         return None  # the laptop's pointer is never drawn into a phone picture

@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import re
 import shlex
+import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Mapping
@@ -24,6 +26,8 @@ MEDIA = frozenset({".mp4", ".mov", ".mkv", ".webm", ".3gp", ".jpg", ".jpeg", ".p
 NOT_MEDIA = "Do It only moves photos, videos and music to the phone"
 APK = "an .apk is never sent to the phone (it would install an app)"
 NAMES = 20  # goa.mp4, goa (2).mp4 ... goa (20).mp4
+CLIPBOARD_DIR = ("Pictures", "Do It")  # under the user's home: where `transfer clipboard` saves the copied picture
+PASTE_TIMEOUT_S = 5.0
 
 
 @dataclass(frozen=True)
@@ -159,3 +163,28 @@ def parse_scan(text: str) -> str | None:
     """scan_file's output ("Result: Bundle[{uri=content://media/external_primary/video/media/42}]") -> the URI."""
     found = _URI.search(text)
     return found[0] if found else None
+
+
+def from_clipboard(home: Path) -> Path | str:
+    """`transfer clipboard`: the picture copied on the laptop, saved as a dated PNG in ~/Pictures/Do It for `plan`, or
+    why not."""
+    got = paste_png()
+    if isinstance(got, str):
+        return got
+    folder = home.joinpath(*CLIPBOARD_DIR)
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / time.strftime("clipboard_%Y-%m-%d_%H-%M-%S.png")
+    path.write_bytes(got)
+    return path
+
+
+def paste_png() -> bytes | str:
+    """The laptop clipboard's picture as PNG bytes (`wl-paste --type image/png`), or why there is none."""
+    try:
+        ran = subprocess.run(["wl-paste", "--no-newline", "--type", "image/png"], stdin=subprocess.DEVNULL,
+                             capture_output=True, timeout=PASTE_TIMEOUT_S)
+    except FileNotFoundError:
+        return "reading the clipboard needs wl-paste (the wl-clipboard package)"
+    except subprocess.TimeoutExpired:
+        return "the clipboard did not answer"
+    return ran.stdout if ran.returncode == 0 and ran.stdout else "the clipboard holds no picture"

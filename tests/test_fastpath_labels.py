@@ -214,7 +214,9 @@ def test_a_risky_name_takes_the_consequence_path_as_a_model_act_does(claude, hos
     runner.start("click send")
     settled(runner, "error")
     (why,) = [v for k, v in runner.emit if k == "error"]
-    assert "denied: test mode: nothing is sent" in why and s.press_at.calls == [] and host.rig.hits == 0
+    from do_it.server.confirm import TEST_MODE
+
+    assert f"denied: {TEST_MODE}" in why and s.press_at.calls == [] and host.rig.hits == 0
     runner.close()
 
 

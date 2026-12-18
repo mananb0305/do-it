@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import dataclasses
 import glob
+import itertools
 import json
 import os
 import socket
+import threading
 from typing import Callable
 
 from .guard import Desk, Window
@@ -116,6 +118,12 @@ def order(command: str, path: str) -> str:
     return data.decode(errors="replace").strip()
 
 
+def lua_string(text: str) -> str:
+    """`text` as one Lua string literal, for a dispatch or an eval: quotes, backslashes and control characters escaped."""
+    return '"' + "".join("\\" + c if c in '"\\' else f"\\{ord(c):03d}" if ord(c) < 32 or ord(c) == 127 else c
+                         for c in text) + '"'
+
+
 class KeyboardStays:
     """With follow_mouse = 1 Hyprland gives the keyboard to the window under the pointer whenever it moves, so putting
     the user's pointer back after an act (act/borrow.py) would take the keyboard from the window Do It just clicked,
@@ -142,7 +150,143 @@ class KeyboardStays:
 
     def after(self, was: str) -> None:
         if self._focused() != was:
-            order(f"dispatch focuswindow address:{was}", self.path)
+            order(f'/dispatch hl.dsp.focus({{ window = "address:{was}" }})', self.path)
+
+
+def focused_monitor(monitors: list[dict]) -> dict:
+    return next((m for m in monitors if m.get("focused")), monitors[0])
+
+
+MIRROR_CLASS = "scrcpy"  # the phone mirror's class (phone/_mirror.py); the user's own scrcpy covers windows the same way
+STRIP = "do_it_strip"  # the Lua global holding the workspace rule, so the next eval, or the next Do It, can drop it
+
+
+class Space:
+    """Do It's own workspace: what it opens goes there and the view goes with it, so a new window never lands behind the
+    user's app or beside a protected one. The first empty normal workspace on the focused monitor, kept while it exists
+    and holds only windows Do It opened or brought there. Pinned windows and Do It's own do not count: a pinned window
+    follows the view to every workspace.
+
+    The phone mirror is pinned at the right edge (or the left, or the middle: `mirror left`), and Do It can neither see
+    nor click what is under it. While it is at one side of the focused monitor, a rule of Hyprland's keeps the tiled
+    area of this workspace clear of it: that side's gap grows by the strip the mirror covers. In the middle it keeps
+    none. The rule is made at runtime over Lua (no config file changes) and dropped when the
+    mirror goes or on close(). Its selector r[N-N] is Do It's own: a rule for "N" would merge into the user's.
+
+    `ask` is one JSON query ("j/clients"), `order` one plain request ("/dispatch ...", "/eval ...") answered "ok"."""
+
+    def __init__(self, ask: Callable[[str], object], order: Callable[[str], str]) -> None:
+        self.ask, self.order = ask, order
+        self.id: int | None = None
+        self.ours: set[str] = set()  # the windows Do It opened or brought there
+        self.strip: object = ...  # (workspace, gaps) the rule keeps now, None without one, ... until first sent
+        self._lock = threading.Lock()  # the launcher's thread and the phone's mirror news both come here
+
+    @classmethod
+    def here(cls) -> Space | None:
+        """On this desktop's Hyprland; None off Hyprland."""
+        path = socket_path()
+        return cls(lambda c: ask(c, path), lambda c: order(c, path)) if path else None
+
+    def show(self) -> int:
+        """Claim the workspace, keep it clear of the mirror and put the view there. Its id."""
+        with self._lock:
+            return self._show()
+
+    def _show(self) -> int:
+        monitors, clients = self.ask("j/monitors"), self.ask("j/clients")
+        ws = self._claim(monitors, clients)
+        self._keep_clear(ws, monitors, clients)
+        m = focused_monitor(monitors)
+        if special := (m.get("specialWorkspace") or {}).get("name", "").removeprefix("special:"):
+            self._send(f"/dispatch hl.dsp.workspace.toggle_special({lua_string(special)})")  # a new window would land in it
+        if m["activeWorkspace"].get("id") != ws:
+            self._send(f"/dispatch hl.dsp.focus({{ workspace = {ws} }})")
+        return ws
+
+    def bring(self, address: str) -> int:
+        """Move a window to the workspace, the view going with it; it is then Do It's. The workspace's id."""
+        with self._lock:
+            return self._bring(address)
+
+    def _bring(self, address: str) -> int:
+        monitors, clients = self.ask("j/monitors"), self.ask("j/clients")
+        ws = self._claim(monitors, clients)
+        self._keep_clear(ws, monitors, clients)
+        self._send(f'/dispatch hl.dsp.window.move({{ workspace = {ws}, follow = true, window = "address:{address}" }})')
+        self.ours.add(address)
+        return ws
+
+    def adopt(self, client: dict) -> None:
+        """A window Do It opened: its own when it is on the workspace."""
+        if self.id is not None and client["workspace"].get("id") == self.id:
+            self.ours.add(client["address"])
+
+    def mine(self, clients: list[dict]) -> list[dict]:
+        """Do It's windows on the workspace."""
+        return [c for c in clients if c.get("address") in self.ours and c["workspace"].get("id") == self.id]
+
+    def sync(self) -> None:
+        """The mirror came, went or moved: keep the workspace clear of it as it is now, the view left where it is.
+        Nothing before Do It has a workspace."""
+        with self._lock:
+            if self.id is not None:
+                self._keep_clear(self.id, self.ask("j/monitors"), self.ask("j/clients"))
+
+    def close(self) -> None:
+        """Drop the mirror's rule, when this made one."""
+        with self._lock:
+            if isinstance(self.strip, tuple):
+                self._drop()
+
+    def _claim(self, monitors: list[dict], clients: list[dict]) -> int:
+        held: dict[int, set[str]] = {}  # workspace id -> the windows that make it someone's
+        for c in clients:
+            if c.get("mapped", True) and not c.get("pinned") and not c.get("class", "").startswith("do-it-"):
+                held.setdefault(c["workspace"].get("id", 0), set()).add(c["address"])
+        workspaces = self.ask("j/workspaces")
+        ids = {w.get("id", 0) for w in workspaces}
+        if self.id in ids and held.get(self.id, set()) <= self.ours:
+            return self.id
+        here = focused_monitor(monitors)["name"]
+        free = [w["id"] for w in workspaces if w.get("id", 0) > 0 and w.get("monitor") == here and not held.get(w["id"])]
+        self.id = min(free, default=None) or next(i for i in itertools.count(1) if i not in ids)
+        self.ours = set()
+        return self.id
+
+    def _keep_clear(self, ws: int, monitors: list[dict], clients: list[dict]) -> None:
+        m = focused_monitor(monitors)
+        w = (m["height"] if m.get("transform", 0) % 2 else m["width"]) / (m.get("scale") or 1)
+        reserved = list(m.get("reserved") or ()) + [0] * 4
+        start, right, middle = m["x"] + reserved[0], m["x"] + w - reserved[2], m["x"] + w / 2
+        mirrors = [c for c in clients if c.get("pinned") and c.get("class") == MIRROR_CLASS and c.get("mapped", True)
+                   and not c.get("hidden")]
+        edge = min((c["at"][0] for c in mirrors if middle < c["at"][0] < right), default=None)
+        ends = [c["at"][0] + c["size"][0] for c in mirrors]
+        end = max((x for x in ends if start < x < middle), default=None)
+        want = None
+        if edge is not None or end is not None:
+            v = [round(float(x)) for x in str(self.ask("j/getoption general:gaps_out").get("css", "0")).split()] or [0]
+            top, gap, bottom, left = {1: v * 4, 2: v * 2, 3: [*v, v[1]]}.get(len(v), v[:4])
+            want = (ws, (top, gap + (round(right - edge) if edge is not None else 0), bottom,
+                         left + (round(end - start) if end is not None else 0)))
+        if want == self.strip:
+            return
+        if want is None:
+            self._drop()  # a rule an earlier Do It left too
+            return
+        top, gap, bottom, left = want[1]
+        self._send(f"/eval if {STRIP} then {STRIP}:set_enabled(false) end {STRIP} = hl.workspace_rule({{ "
+                   f'workspace = "r[{ws}-{ws}]", gaps_out = {{ top = {top}, right = {gap}, bottom = {bottom}, left = {left} }} }})')
+        self.strip = want
+
+    def _drop(self) -> None:
+        self._send(f"/eval if {STRIP} then {STRIP}:set_enabled(false) {STRIP} = nil end")
+        self.strip = None
+
+    def _send(self, command: str) -> None:
+        if (reply := self.order(command)) != "ok":
+            raise RuntimeError(f"hyprland refused {command!r}: {reply}")
 
 
 MOD_NAMES = ((64, "super"), (4, "ctrl"), (8, "alt"), (1, "shift"))

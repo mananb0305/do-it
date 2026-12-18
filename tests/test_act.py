@@ -117,9 +117,12 @@ def test_type_chunks_and_scroll_direction():
 
 
 def test_drag_has_down_moves_up():
-    kinds = [e.kind for e in plan("drag 0 0 100 100") if e.kind != "sleep"]
+    evs = plan("drag 0 0 100 100")
+    kinds = [e.kind for e in evs if e.kind != "sleep"]
     assert kinds[0] == "mouse_move" and kinds[1] == "mouse_down" and kinds[-1] == "mouse_up"
     assert kinds.count("mouse_drag") == 8
+    assert evs[2].kind == "sleep" and evs[2].ms >= 80
+    assert evs[-2].kind == "sleep" and evs[-2].ms >= 60
 
 
 def test_parse_combo_aliases():

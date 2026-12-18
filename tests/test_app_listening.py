@@ -77,6 +77,36 @@ def test_narration_and_someone_elses_words_are_not(text):
     assert not addressed(text)
 
 
+REQUEST_AFTER_A_LEAD_IN = [
+    "Yeah, hi. Can you close Instagram on my phone?",
+    "Yeah. Hi. Close Instagram on my mobile.",
+    "Reading your messages now. Can you do one thing? Just close Instagram on my phone.",
+    "Okay, it doesn't matter. Go back. Open WhatsApp and open the family group.",
+    "Ok. Cool. Unlock the screen. Swipe up.",
+    "First one, the veggie meal, that's fine. Ah, select the veggie meal.",
+    "I'm tired of this. Ok. Now go back and remove the draft in the work group.",
+    "This one. The videos. No. I mean open my phone screen, it's on the right.",
+]
+QUESTIONS_TO_IT = [
+    "Why can't you close the phone mirror window?", "What don't you get?", "What you don't get?",
+    "And why aren't you using my phone right now?", "But why can't you do it?", "Are you able to see it?",
+]
+ABOUT_MY_DEVICES = [
+    "There is already a group open on my phone screen. Send it there.", "Now my phone is unlocked.",
+    "The video on my laptop.", "My phone's screen, on the left side.",
+]
+
+
+@pytest.mark.parametrize("text", REQUEST_AFTER_A_LEAD_IN + QUESTIONS_TO_IT + ABOUT_MY_DEVICES)
+def test_a_request_a_question_to_it_or_words_about_the_users_devices_anywhere_in_the_words_are_addressed(text):
+    assert addressed(text)
+
+
+@pytest.mark.parametrize("text", ["Testing.", "Hello.", "The podcast is back this week.", "Stay only people I"])
+def test_chit_chat_and_background_speech_out_of_the_blue_are_still_not_addressed(text):
+    assert not addressed(text)
+
+
 @pytest.mark.parametrize("text, language", [("He went home.", "hi-IN"), ("वह घर गया", "en"), ("Er ging nach Hause.", "ta-IN")])
 def test_the_check_is_english_only_so_other_languages_and_scripts_always_pass(text, language):
     assert addressed(text, language)
@@ -119,6 +149,23 @@ def test_with_the_name_required_words_without_it_or_with_nothing_after_it_are_ig
 def test_stopping_by_voice_never_needs_the_name(text, steering):
     assert stopping(text)
     assert heed(text, steering=steering, named=True) == (text, "")
+
+
+@pytest.mark.parametrize("text", ["The phone window now.", "I don't understand.", "Cool.", "WhatsApp group.",
+                                  "It's in the clipboard."])
+def test_words_that_follow_do_its_answer_are_heard_however_they_read(text):
+    kept, why = heed(text, following=True)
+    assert kept == text and why
+    assert heed(text)[0] is None
+
+
+def test_words_that_read_as_a_request_are_heard_as_one_even_when_they_follow_an_answer():
+    assert heed("Open Firefox.", following=True) == ("Open Firefox.", "")
+
+
+def test_with_the_name_required_following_an_answer_is_not_enough():
+    kept, why = heed("I don't understand.", named=True, following=True)
+    assert kept is None and why
 
 
 def test_without_the_setting_the_name_and_a_comma_is_taken_off_but_do_it_again_is_words():

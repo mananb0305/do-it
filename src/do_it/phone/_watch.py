@@ -137,6 +137,8 @@ class TouchWatch:
             if now - last < self.BURST_S or not self.engaged():
                 continue
             last = now
+            log.info("a finger on the phone's touchscreen (%s: %s): the user takes over", self.node,
+                     " ".join(line.split()))
             try:
                 self.on_touch(now)
             except Exception:

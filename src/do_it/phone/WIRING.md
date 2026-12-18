@@ -791,7 +791,7 @@ PHONE_GUIDE = (
     "When the result says what this link cannot do (`lost`), do not try it. When the phone cannot be reached, tell the "
     "user the fix the result gives and do not retry. "
     "The user's finger on the phone pauses you, as their mouse does on the laptop. Share, Post, Send, Delete and Pay "
-    "on the phone wait for the user's yes, as on the laptop."
+    "on the phone go as on the laptop: Do It asks, does it or refuses, as the user's Risky acts setting says."
 )
 ```
 

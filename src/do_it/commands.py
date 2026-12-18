@@ -10,9 +10,10 @@ One command per line; a line is executed as soon as its newline arrives.
     task add "..." | task activate ID | task done ID | note "..."
     open "app"          focus "app or window title"
                         (start an installed app, or raise a window: one step, no typing)
-    home | back | recents | transfer "path"
-                        (with on="phone" only: the phone's keys, and a laptop file into its gallery; open "app"
-                        opens a phone app there, and focus is refused)
+    home | back | recents | transfer "path" | transfer clipboard | mirror on|off|left|center|right
+                        (with on="phone" only: the phone's keys, a laptop file or the copied picture into its
+                        gallery, and Do It's own mirror window shown, closed or moved; open "app" opens a phone app
+                        there, and focus is refused)
     open "https://..."  (open a web page in a new tab of the browser in use)
     click @"Name"       click @"Name"#2
                         (the control of that name in the window in front, found right before the click)
@@ -50,8 +51,9 @@ POINTER = {"move", "click", "double", "drag", "scroll", "inspect"}
 SHOW_VERBS = {"point_at", "text", "color"} | INK_VERBS
 COORD_VERBS = POINTER | {"point_at", "circle", "arrow", "highlight"}
 STRING_VERBS = {"type", "say", "done", "note", "text"}
-PHONE_VERBS = {"home", "back", "recents", "transfer"}  # parsed only with on="phone" (do_it.phone.phone.OPS, with open)
+PHONE_VERBS = {"home", "back", "recents", "transfer", "mirror"}  # only with on="phone" (phone.OPS, with open)
 LAPTOP_ONLY = {"focus"}  # the phone has no windows to raise
+MIRROR_SIDES = {"left": "left", "center": "center", "centre": "center", "middle": "center", "right": "right"}
 MAX_PATH_CHARS = 4096
 MAX_WAIT_MS = 10_000
 MAX_TYPE_CHARS = 2_000
@@ -266,16 +268,24 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
 
     if on == "phone" and verb in LAPTOP_ONLY:
         return bad(f'{verb} works only on the laptop: on the phone, open "App" brings an app to the front')
-    if on == "phone" and verb == "click" and rest.startswith("@"):
-        return bad('click @"Name" works only on the laptop: on the phone, click X Y "what it is"')
     if on == "phone" and verb == "open" and URL_LIKE.match(_unquote(rest).strip()):
         return bad('open "https://..." works only on the laptop: on the phone, open the browser app and type the address')
+    if verb == "transfer" and rest.lower() == "clipboard":
+        return Command("transfer", {"clipboard": True}, raw, index)
     if verb == "transfer":
         quoted = re.fullmatch(r"([\"'])(?:\\.|(?!\1).)*\1", rest)
         path = _unquote(rest) if quoted else ""
         if not path or len(path) > MAX_PATH_CHARS or not path.isprintable():
-            return bad('transfer needs one quoted path: transfer "/home/me/Videos/reel.mp4"')
+            return bad('transfer needs one quoted path, transfer "/home/me/Videos/reel.mp4", or transfer clipboard')
         return Command("transfer", {"path": path}, raw, index)
+    if verb == "mirror":
+        said = rest.lower()
+        if said in MIRROR_SIDES:
+            return Command("mirror", {"on": True, "at": MIRROR_SIDES[said]}, raw, index)
+        if said not in ("on", "off"):
+            return None if m.group(1)[0].isupper() else bad(
+                "mirror takes on, off, left, center or right: mirror off closes the mirror, mirror center moves it")
+        return Command("mirror", {"on": said == "on"}, raw, index)
     if verb in PHONE_VERBS:
         if rest:
             return None if m.group(1)[0].isupper() else bad(f"{verb} takes nothing after it")

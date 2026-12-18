@@ -114,8 +114,8 @@ class Text:
 
 @dataclass(frozen=True)
 class Paste:
-    """SET_CLIPBOARD with paste=true: the server puts `text` in the phone's clipboard and presses paste. The only way
-    non-ASCII (Hindi, emoji) reaches the phone. The text stays in the phone's clipboard, readable by any app, so it is
+    """SET_CLIPBOARD with paste=true: the server puts `text` in the phone's clipboard and presses paste. How the hands
+    type every text: it lands in the field at once, in any language. The text stays in the phone's clipboard, readable by any app, so it is
     for captions and never secrets (tier 1 refuses a typed secret before it gets here). `sequence` != 0 asks the server
     for an ACK_CLIPBOARD carrying it."""
     text: str
@@ -215,7 +215,7 @@ def ack_sequence(b: bytes) -> int | None:
     return None
 
 
-def server_args(scid: int, max_size: int, max_fps: int = 30, bit_rate: int = 8_000_000) -> list[str]:
+def server_args(scid: int, max_size: int, max_fps: int = 15, bit_rate: int = 8_000_000) -> list[str]:
     """The `app_process` arguments after the class name for OUR server instance, so the user's scrcpy window (another
     client of another server) is never touched:
         PROTOCOL, scid=%08x, log_level=info, video=true, audio=false, control=true, raw_stream=true,

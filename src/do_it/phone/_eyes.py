@@ -46,6 +46,7 @@ TILE_LEVEL = 3  # a tile changed when its mean grey (0..255) moved this much: a 
 NEAR_TILES = 1  # `near` judges quiet over its own tile and this many tiles around it
 MIN_PAIRS = 4  # fewer picture pairs than this in the window: too few to call anything busy
 KEEP_S = 3.0  # how long each picture's changed tiles are kept (BUSY_WINDOW_S before an act, CAP_S after it)
+IDLE_SNAP_S = 0.35  # an alive stream that stays still this long on snap() is sampled via adb screencap instead
 SNAP_SETTLE_S = 0.25
 
 Box = tuple[int, int, int, int]  # x, y, w, h in phone frame pixels
@@ -100,8 +101,10 @@ class StreamEyes:
     was not acting (outside the last act, from its start until it settled)."""
     video = True
 
-    def __init__(self, link: Link, ring_size: int, clock: SessionClock, withhold: Withhold) -> None:
+    def __init__(self, link: Link, ring_size: int, clock: SessionClock, withhold: Withhold,
+                 adb: Adb | None = None, max_size: int = 0) -> None:
         self.link, self.clock, self.withhold = link, clock, withhold
+        self.adb, self.max_size = adb, max_size
         self.ring = FrameRing(ring_size)
         self._new = threading.Condition()
         self._changes: deque[tuple[float, frozenset[tuple[int, int]]]] = deque()  # (picture mono, tiles changed)
@@ -111,6 +114,8 @@ class StreamEyes:
         self._ended = False
         self._stop = threading.Event()
         self._reader: threading.Thread | None = None
+        self._snap_gate = ChangeGate()
+        self._snap_lock = threading.Lock()
 
     def start(self) -> None:
         with self._new:
@@ -168,12 +173,23 @@ class StreamEyes:
 
     def snap(self, timeout: float = 2.0) -> Frame:
         asked = time.monotonic()
+        wait_s = min(timeout, IDLE_SNAP_S) if self._kept is not None and self.adb is not None else timeout
         with self._new:
             self._snap_after = asked if self._snap_after is None else min(self._snap_after, asked)
-            self._new.wait_for(lambda: self._kept is not None and self._kept[0] > asked or self._ended, timeout)
-            if self._kept is None or self._kept[0] <= asked:
-                raise TimeoutError(f"no picture from the phone in {timeout:.1f} s")
-            return self._kept[1]
+            self._new.wait_for(lambda: self._kept is not None and self._kept[0] > asked or self._ended, wait_s)
+            if self._kept is not None and self._kept[0] > asked:
+                return self._kept[1]
+            ended = self._ended
+        # scrcpy only pushes H.264 frames when pixels change (and ffmpeg holds 1 frame waiting for the next NAL).
+        # On a static/idle screen while the link is still alive, grab one adb screencap instead of reporting NO_PICTURE.
+        if not ended and self.link.alive and self.adb is not None and self.max_size > 0:
+            frame = grab_screencap(self.adb, self.max_size, self.clock, self.withhold, self.ring,
+                                   self._snap_gate, self._snap_lock)
+            with self._new:
+                self._kept = (time.monotonic(), frame)
+                self._snap_after = None
+            return frame
+        raise TimeoutError(f"no picture from the phone in {timeout:.1f} s")
 
     def settle(self, since: float, near: tuple[float, float] | None = None) -> Reaction:
         cap = since + CAP_S
@@ -237,24 +253,7 @@ class SnapEyes:
 
     def snap(self, timeout: float = 2.0) -> Frame:
         """`timeout` is adb's: a screencap that fails or hangs raises TimeoutError."""
-        try:
-            jpeg = self.adb.screencap()
-        except AdbError as exc:
-            raise TimeoutError(f"no screencap from the phone: {exc}") from exc
-        t = self.clock.now()
-        full = Image.open(io.BytesIO(jpeg))
-        img = downscale(full, self.max_size)
-        size = Size(*img.size)
-        why = self.withhold()
-        if why:
-            jpeg, img = grey(size), Image.new("RGB", size, GREY)
-        elif img is not full:
-            jpeg = encode_jpeg(img)
-        with self._lock:
-            _, changed, score = self._gate.check(img, t)
-            frame = Frame(jpeg, size.width, size.height, t, display=phone_display(size), changed=changed, diff=score,
-                          meta={"withheld": why} if why else {})
-            return self.ring.push(frame)
+        return grab_screencap(self.adb, self.max_size, self.clock, self.withhold, self.ring, self._gate, self._lock)
 
     def settle(self, since: float, near: tuple[float, float] | None = None) -> Reaction:
         time.sleep(max(0.0, since + SNAP_SETTLE_S - time.monotonic()))
@@ -264,6 +263,29 @@ class SnapEyes:
 
     def busy(self) -> tuple[Box, ...]:
         return ()
+
+
+def grab_screencap(adb: Adb, max_size: int, clock: SessionClock, withhold: Withhold, ring: FrameRing,
+                   gate: ChangeGate, lock: threading.Lock) -> Frame:
+    """Take one adb screencap, scale to `max_size`, mask if withheld, and push into `ring`."""
+    try:
+        jpeg = adb.screencap()
+    except AdbError as exc:
+        raise TimeoutError(f"no screencap from the phone: {exc}") from exc
+    t = clock.now()
+    full = Image.open(io.BytesIO(jpeg))
+    img = downscale(full, max_size)
+    size = Size(*img.size)
+    why = withhold()
+    if why:
+        jpeg, img = grey(size), Image.new("RGB", size, GREY)
+    elif img is not full:
+        jpeg = encode_jpeg(img)
+    with lock:
+        _, changed, score = gate.check(img, t)
+        frame = Frame(jpeg, size.width, size.height, t, display=phone_display(size), changed=changed, diff=score,
+                      meta={"withheld": why} if why else {})
+        return ring.push(frame)
 
 
 def grey(size: Size, quality: int = 70) -> bytes:

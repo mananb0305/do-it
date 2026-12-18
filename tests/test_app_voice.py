@@ -7,6 +7,7 @@ import json
 import math
 import os
 import queue
+import random
 import stat
 import sys
 import threading
@@ -17,6 +18,7 @@ import httpx
 import pytest
 
 from do_it.linux.app import AUDIO_RATE, Failed, Said
+from do_it.audio.vad import EnergyVAD, rms_dbfs
 from do_it.config import Config
 from do_it.linux.app.voice import (
     CHUNK_BYTES,
@@ -96,7 +98,7 @@ def test_mic_hands_over_aligned_chunks_and_reaps_the_recorder(recorder):
     mic.start()
     assert wait_for(lambda: sum(map(len, got)) == len(pcm))
     mic.stop()
-    assert b"".join(got) == pcm
+    assert abs(rms_dbfs(b"".join(got)) - rms_dbfs(pcm)) < 0.2
     assert all(len(c) % 2 == 0 and len(c) <= CHUNK_BYTES for c in got)
     assert not alive(recorder.pid)
 
@@ -170,6 +172,24 @@ def test_a_mic_stopped_on_purpose_does_not_report_an_end(recorder):
     mic.start()
     mic.stop()
     assert not ended.wait(0.3) and mic.failure is None
+
+
+def test_speech_opens_an_utterance_on_a_mic_with_a_large_offset(recorder):
+    rnd = random.Random(3)
+    hush, said = int(AUDIO_RATE * 4), int(AUDIO_RATE * 1)
+    pcm = array.array("h", (
+        round(7030 + rnd.gauss(0, 300) + (3400 * math.sin(2 * math.pi * 220 * i / AUDIO_RATE) if i >= hush else 0))
+        for i in range(hush + said)
+    )).tobytes()
+    recorder.play(pcm)
+    got = []
+    mic = Mic(got.append)
+    mic.start()
+    assert wait_for(lambda: sum(map(len, got)) == len(pcm))
+    mic.stop()
+    vad = EnergyVAD(rate=AUDIO_RATE)
+    starts = [e.t for c in got for e in vad.feed(c) if e.kind == "start"]
+    assert any(4.0 <= t <= 4.3 for t in starts), starts
 
 
 class FakeMic:

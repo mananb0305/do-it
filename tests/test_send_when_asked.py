@@ -409,7 +409,8 @@ def test_a_post_word_allows_a_post_and_a_send_word_a_send_only(monkeypatch, tmp_
     asyncio.run(go())
 
 
-@pytest.mark.parametrize("label", ["Send", "Send message", "send now", "Send email", "Send reply"])
+@pytest.mark.parametrize("label", ["Send", "Send message", "send now", "Send email", "Send reply", "Send in Team chat",
+                                   "Send to Priya", "Send message in Family :: Group"])
 def test_the_labels_of_a_plain_send(monkeypatch, tmp_path, label):
     async def go():
         async with desk(monkeypatch, tmp_path, consequences="said") as d:
@@ -419,7 +420,9 @@ def test_the_labels_of_a_plain_send(monkeypatch, tmp_path, label):
     asyncio.run(go())
 
 
-@pytest.mark.parametrize("label", ["Send and archive", "Send later", "Send $20", "Send money", "Send to all", "Send & delete"])
+@pytest.mark.parametrize("label", ["Send and archive", "Send later", "Send $20", "Send money", "Send to all", "Send & delete",
+                                   "Send to everyone", "Send in 5 minutes", "Send to all contacts", "Send in Team chat and archive",
+                                   "Send to trash", "Send in Team chat later"])
 def test_any_other_send_label_is_a_card(monkeypatch, tmp_path, label):
     async def go():
         async with desk(monkeypatch, tmp_path, consequences="said") as d:

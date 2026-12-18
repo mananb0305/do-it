@@ -275,7 +275,7 @@ class FakeStream:
         outer = self
 
         class Utterance:
-            def send(self, pcm):
+            def send(self, pcm, speech=None):
                 outer.sent.append(pcm)
 
             def finalize(self):
@@ -343,11 +343,16 @@ def test_the_stream_is_closed_when_the_mic_is():
 
 
 class FakeDeepgram:
-    """A Deepgram /v1/listen WebSocket: answers each Finalize with the next scripted transcript."""
+    """A Deepgram /v1/listen WebSocket: answers a Finalize with the next scripted transcript. As Deepgram documents,
+    each result covers the audio from the end of the last final to now (`start`, `duration`, in seconds of the audio
+    sent), and a Finalize is not answered when no significant audio waits to be finalized: here, `significant_s` or
+    less (none, by default)."""
 
-    def __init__(self, *replies, delay=0.0, finalize=True, early=()):
+    def __init__(self, *replies, delay=0.0, finalize=True, early=(), significant_s=0.0):
         self.replies, self.delay, self.finalize, self.early = list(replies), delay, finalize, list(early)
+        self.significant_s = significant_s
         self.audio, self.controls, self.headers, self.paths, self.connections = [], [], [], [], 0
+        self.received = self.final_to = 0.0  # seconds of audio on this connection, and how much of it is final
         self.server = serve(self.handle, "127.0.0.1", 0)
         self.url = f"ws://127.0.0.1:{self.server.socket.getsockname()[1]}/v1/listen"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -357,21 +362,31 @@ class FakeDeepgram:
         return json.dumps({"type": "Results", "is_final": final, "speech_final": final, "from_finalize": finalized,
                            "channel": {"alternatives": [{"transcript": text}]}})
 
+    def timed(self, raw):
+        """The result as Deepgram sends it: over the audio not yet final. A final makes that audio final."""
+        event = json.loads(raw)
+        event["start"], event["duration"] = self.final_to, round(self.received - self.final_to, 6)
+        if event["is_final"]:
+            self.final_to = self.received
+        return json.dumps(event)
+
     def handle(self, ws):
         self.connections += 1
+        self.received = self.final_to = 0.0
         self.headers.append(ws.request.headers.get("Authorization"))
         self.paths.append(ws.request.path)
         for message in ws:
             if isinstance(message, bytes):
                 self.audio.append(message)
+                self.received += len(message) / 2 / AUDIO_RATE
                 if self.early:
-                    ws.send(self.early.pop(0))
+                    ws.send(self.timed(self.early.pop(0)))
                 continue
             control = json.loads(message)
             self.controls.append(control["type"])
-            if control["type"] == "Finalize" and self.finalize:
+            if control["type"] == "Finalize" and self.finalize and self.received - self.final_to > self.significant_s:
                 time.sleep(self.delay)
-                ws.send(self.results(self.replies.pop(0), finalized=True))
+                ws.send(self.timed(self.results(self.replies.pop(0), finalized=True)))
 
     def stop(self):
         self.server.shutdown()
@@ -546,6 +561,32 @@ def test_a_final_that_never_comes_times_out_and_the_next_utterance_gets_a_fresh_
     assert again.finish() == "Never."
     assert server.connections == 2
     engine.close()
+
+
+def test_words_deepgram_made_final_by_itself_are_not_waited_on_when_its_finalize_gets_no_answer(deepgram):
+    server = deepgram(early=[FakeDeepgram.results("Open it.")])  # its endpointing finalized all the audio
+    engine = live(server, finalize_wait_s=0.5)
+    utterance = engine.begin()
+    utterance.send(tone(0.3))
+    assert utterance.finish() == "Open it."
+    assert server.controls == ["Finalize"]  # asked, and left unanswered: nothing was left to finalize
+    engine.close()
+
+
+def test_a_noisy_mic_after_the_words_does_not_hold_up_the_streamed_words(deepgram):
+    """The room's noise after the words is above the level that counts as voiced, but the VAD hears it as the
+    background it is. If the only audio that waits on a Finalize is that noise, Deepgram need not answer it."""
+    server = deepgram("Open it.", significant_s=0.3)
+    mic = StreamMic()
+    stt = Script("the clip's words")
+    hearing = Hearing(stt, mic_factory=mic, stream=live(server, finalize_wait_s=0.5), short_ms=400, long_ms=900)
+    heard = queue.Queue()
+    hearing.start(heard.put)
+    mic.feed(fan(2, -50))  # the VAD learns the room
+    mic.feed(mix(fan(0.5, -44, seed=2), tone(0.5)) + fan(0.8, -44, seed=3))
+    assert heard.get(timeout=3).text == "Open it."
+    assert stt.clips == []
+    hearing.close()
 
 
 def test_a_connection_that_cannot_be_made_fails_the_utterance_so_it_can_be_transcribed_as_a_clip():
@@ -964,7 +1005,7 @@ class Interim:
         class Utterance:
             show = ear = None
 
-            def send(self, pcm):
+            def send(self, pcm, speech=None):
                 if self.show and any(pcm):
                     self.show(self, outer.words)
 

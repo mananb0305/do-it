@@ -25,6 +25,7 @@ from typing import Callable
 from urllib.parse import urlencode
 
 import httpx
+import numpy as np
 from websockets.exceptions import ConnectionClosed
 
 from ...audio.sources import resample
@@ -76,6 +77,33 @@ class MicError(RuntimeError):
     pass
 
 
+class DCBlock:
+    """Takes out the constant offset some mics add to every sample: the built-in one on an AMD laptop sits near +7030,
+    which the voice detector would hear as loud sound. A one-pole high-pass, y[n] = x[n] - x[n-1] + R*y[n-1], cuts
+    below about 20 Hz at 24 kHz. It starts from the first chunk's mean, so the offset is gone from the first sample."""
+
+    R = 0.995
+    BLOCK = 4096  # R**-BLOCK stays far inside a float
+
+    def __init__(self) -> None:
+        self._x: float | None = None
+        self._y = 0.0
+
+    def __call__(self, pcm: bytes) -> bytes:
+        x = np.frombuffer(pcm, dtype="<i2").astype(np.float64)
+        if not len(x):
+            return pcm
+        if self._x is None:
+            self._x = x.mean()
+        y = np.empty_like(x)
+        for i in range(0, len(x), self.BLOCK):
+            part = x[i : i + self.BLOCK]
+            gain = self.R ** np.arange(1, len(part) + 1)
+            y[i : i + len(part)] = gain * (self._y + np.cumsum(np.diff(part, prepend=self._x) / gain))
+            self._x, self._y = part[-1], y[i + len(part) - 1]
+        return np.clip(np.round(y), -32768, 32767).astype("<i2").tobytes()
+
+
 class Mic:
     """Records the default microphone, handing `on_audio` ~50 ms chunks on a reader thread.
     A recorder that dies by itself sets `failure` and calls `on_end`, from that thread."""
@@ -102,13 +130,13 @@ class Mic:
             )
         except OSError as e:
             raise MicError(f"could not start {tool}: {e}") from e
-        self._thread = threading.Thread(target=self._read, args=(self._proc,), daemon=True)
+        self._thread = threading.Thread(target=self._read, args=(self._proc, DCBlock()), daemon=True)
         self._thread.start()
 
-    def _read(self, proc: subprocess.Popen) -> None:
+    def _read(self, proc: subprocess.Popen, clean: DCBlock) -> None:
         # A buffered read(n) blocks until n bytes, so chunks stay sample-aligned.
         while chunk := proc.stdout.read(CHUNK_BYTES):
-            self.on_audio(chunk[: len(chunk) // 2 * 2])
+            self.on_audio(clean(chunk[: len(chunk) // 2 * 2]))
         if proc is self._proc:
             self.failure = f"the microphone recorder exited with code {proc.wait()}"
             self.on_end()
@@ -665,7 +693,7 @@ class _Hearer:
         """The audio the VAD has gathered since the last call goes to the streaming engine as it comes,
         so its text is ready when the speaker stops."""
         if self.utterance is not None:
-            self.utterance.send(pcm[self.sent :])
+            self.utterance.send(pcm[self.sent :], speech=self.vad.silent_ms == 0)
         self.sent = len(pcm)
 
     def close(self) -> None:
@@ -731,7 +759,7 @@ class _Hearer:
             except Exception:
                 if take.n:  # the clip holds the words the order took: sending it would have them pressed twice
                     log.warning("streaming transcription failed after the order took words", exc_info=True)
-                    if utterance.unfinalized or utterance.pending:
+                    if utterance.missing:
                         self.report(Failed("Deepgram dropped out while you spoke: the last words may be missing",
                                            fatal=False), epoch)
                     return " ".join(utterance.finals)
@@ -837,19 +865,22 @@ class Hearing(MicVoice):
 
 KEEPALIVE = json.dumps({"type": "KeepAlive"})
 FINALIZE = json.dumps({"type": "Finalize"})
+FINAL_SLACK_S = 0.025  # a final this close short of the end of the speech covers it: Deepgram rounds its times
 
 
 class _Utterance:
-    """What one stretch of speech has had back from Deepgram so far."""
+    """What one stretch of speech has had back from Deepgram so far. Positions are seconds of the audio sent on the
+    connection, the clock Deepgram stamps each result with (`start` and `duration`)."""
 
-    def __init__(self, link: "_Link"):
+    def __init__(self, link: "_Link", began: float):
         self.link = link
+        self.began = began  # where its audio starts
+        self.spoke_to = began  # where its speech ends, so far
+        self.asked_to = began  # where its speech ended when it last sent a Finalize
         self.finals: list[str] = []
         self.done = threading.Event()
         self.error: Exception | None = None
-        self.pending = 0  # Finalize frames sent and not yet answered
-        self.unfinalized = True  # audio with words in it has gone out since the last Finalize
-        self.ending = False  # finish() was called: when the last answer is in, the utterance is complete
+        self.ending = False  # finish() was called: once finals cover its speech, the utterance is complete
         self.ear = None
         self.interim = ""  # Deepgram's guess at the words after the last final: shown, never used
         self.show = None  # show(utterance, words): the text so far, for the island
@@ -859,39 +890,48 @@ class _Utterance:
         if self.show is not None:
             self.show(self, " ".join([*self.finals, self.interim]).strip())
 
-    def send(self, pcm: bytes) -> None:
+    @property
+    def missing(self) -> bool:
+        """Speech has gone out that no final covers yet."""
+        return self.spoke_to > self.began and self.link.heard < self.spoke_to - FINAL_SLACK_S
+
+    def send(self, pcm: bytes, speech: bool | None = None) -> None:
+        """`speech`: whether `pcm` ends in speech, as the caller's VAD heard it. Without one, any of it loud enough."""
         if pcm:
             try:
-                self.link.send(pcm)
-                self.unfinalized = self.unfinalized or _voiced_s(pcm) > 0
+                at = self.link.send(pcm)
             except Exception as exc:
                 self.error = exc  # finish() reports it
+                return
+            if speech if speech is not None else _voiced_s(pcm) > 0:
+                self.spoke_to = at
 
     def finalize(self) -> None:
         """Ask for the words so far while the speaker may still go on, so the answer is already on its way when
-        the utterance closes. Words said after it are finalized again by finish()."""
-        if not self.unfinalized:
+        the utterance closes. Words said after it are finalized again by finish(). Deepgram need not answer a
+        Finalize when its own finals already cover the audio, so nothing waits on the answer itself: see missing."""
+        if self.spoke_to <= self.asked_to:
             return
-        self.unfinalized = False
-        with self.link.lock:
-            self.pending += 1
-            self.link.finalizing.append(self)
+        self.asked_to = self.spoke_to
         try:
             self.link.send(FINALIZE)
         except Exception as exc:
             self.error = self.error or exc
 
     def finish(self) -> str:
-        """The text, once Deepgram has finalized the audio sent so far."""
+        """The text, once Deepgram's finals cover the speech sent."""
         engine = self.link.engine
         self.finalize()
         with self.link.lock:
             self.ending = True
-            if self.pending == 0:
+            if not self.missing:
                 self.link.complete(self)
         if self.error is None and not self.done.wait(engine.finalize_wait_s):
-            self.link.close()  # the answer may still arrive and would be taken for the next utterance's
-            raise TimeoutError(f"Deepgram gave no final transcript within {engine.finalize_wait_s:g} s")
+            with self.link.lock:
+                where = (f"finals reach {self.link.heard:.2f} s, its speech {self.spoke_to:.2f} s, "
+                         f"{self.link.sent:.2f} s sent{'' if self.link.ws else ', not connected'}")
+            self.link.close()  # a connection that leaves speech unfinalized this long is not kept
+            raise TimeoutError(f"Deepgram gave no final transcript within {engine.finalize_wait_s:g} s: {where}")
         if self.error is not None:
             raise ConnectionError(f"Deepgram connection failed: {self.error}")
         return " ".join(self.finals).strip()
@@ -909,29 +949,35 @@ class _Link:
         self.error: Exception | None = None
         self.backlog: list[str | bytes] = []  # frames made before the connection was up
         self.waiting: collections.deque[_Utterance] = collections.deque()
-        self.finalizing: collections.deque[_Utterance] = collections.deque()  # who asked, in the order asked
+        self.sent = 0.0  # seconds of audio sent, the backlog's too
+        self.heard = 0.0  # how far into that audio Deepgram's finals reach
         self.stop = threading.Event()
         threading.Thread(target=self.run, name="do-it-deepgram", daemon=True).start()
 
     def begin(self) -> _Utterance:
-        utterance = _Utterance(self)
         with self.lock:
+            utterance = _Utterance(self, self.sent)
             if self.dead:
                 utterance.error = self.error or ConnectionError("Deepgram connection closed")
             else:
                 self.waiting.append(utterance)
         return utterance
 
-    def send(self, frame: str | bytes) -> None:
+    def send(self, frame: str | bytes) -> float:
+        """Returns the seconds of audio sent, this frame's included."""
         with self.lock:
             if self.dead:
                 raise self.error or ConnectionError("Deepgram connection closed")
+            if isinstance(frame, bytes):
+                self.sent += len(frame) / 2 / AUDIO_RATE
+            at = self.sent
             if self.ws is None:
                 self.backlog.append(frame)
-                return
+                return at
             ws = self.ws
         with self.sending:  # not under self.lock: a stalled network must not hold up close, begin and fail
             ws.send(frame)
+        return at
 
     def run(self) -> None:
         engine = self.engine
@@ -970,7 +1016,8 @@ class _Link:
             if event.get("type") != "Results":
                 return
             text = event["channel"]["alternatives"][0]["transcript"].strip()
-        except (ValueError, KeyError, IndexError, AttributeError):
+            end = float(event.get("start", 0)) + float(event.get("duration", 0))
+        except (ValueError, KeyError, IndexError, AttributeError, TypeError):
             return
         if not event.get("is_final"):
             with self.lock:  # an interim result is only shown: it is of the newest audio, the last utterance's
@@ -979,31 +1026,24 @@ class _Link:
                 owner.interim = text
                 owner.shown()
             return
-        with self.lock:
-            finalized = bool(event.get("from_finalize"))
-            if finalized and not self.finalizing:
-                return
-            if finalized:
-                owner = self.finalizing.popleft()
-            elif text and self.waiting:
-                owner = self.waiting[0]
-                owner.pending += 1  # an answer still on its way: finish() must wait for it
-            else:
-                return
+        with self.lock:  # the words are the last utterance's that began before the audio they end in
+            owner = next((u for u in reversed(self.waiting) if u.began < end), None)
         # Not under the lock: the ear can end the order, which waits for the input port, and a lock held
         # that long would stop the audio thread's begin() and send() behind it.
-        taken = bool(text) and owner.ear is not None and owner.ear(text)
+        taken = bool(text) and owner is not None and owner.ear is not None and owner.ear(text)
         with self.lock:
-            if text and not taken:
-                owner.finals.append(text)
-            owner.interim = ""
-            owner.pending -= 1
-            if owner.ending and owner.pending == 0:
-                self.complete(owner)
-        owner.shown()
+            if owner is not None:
+                if text and not taken:
+                    owner.finals.append(text)
+                owner.interim = ""
+            self.heard = max(self.heard, end)  # only now: a finish() meanwhile must wait for these words
+            for utterance in [u for u in self.waiting if u.ending and not u.missing]:
+                self.complete(utterance)
+        if owner is not None:
+            owner.shown()
 
     def complete(self, utterance: _Utterance) -> None:
-        """Every answer it asked for is in. With the lock held."""
+        """Finals cover its speech. With the lock held."""
         with contextlib.suppress(ValueError):  # already ended by a failure
             self.waiting.remove(utterance)
         utterance.done.set()
@@ -1014,7 +1054,6 @@ class _Link:
                 return
             self.dead, self.error = True, exc
             waiting, self.waiting = list(self.waiting), collections.deque()
-            self.finalizing.clear()
             ws = self.ws
         self.stop.set()
         for utterance in waiting:
@@ -1040,7 +1079,7 @@ class DeepgramLive:
     URL = "wss://api.deepgram.com/v1/listen"
 
     def __init__(self, api_key: str, language: str = "en", model: str = "nova-3", url: str | None = None,
-                 keepalive_s: float = 4.0, finalize_wait_s: float = 1.5):
+                 keepalive_s: float = 4.0, finalize_wait_s: float = 2.5):
         from websockets.sync.client import connect
 
         self.api_key, self.language, self.model = api_key, language, model

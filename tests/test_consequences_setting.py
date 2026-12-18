@@ -2,6 +2,8 @@
 else: no act line, tool call or model message reaches it, and no source file but the window's path assigns it."""
 import ast
 import asyncio
+import re
+import time
 from pathlib import Path
 
 import pytest
@@ -44,12 +46,33 @@ def test_no_act_line_tool_or_model_message_can_turn_test_mode_off(monkeypatch, t
     asyncio.run(run())
 
 
-def test_the_test_mode_refusal_names_the_settings_row_the_user_changes_and_the_config_for_use_without_the_app():
+def test_the_test_mode_refusal_gives_the_user_the_settings_row_and_both_choices_that_let_it_send_once():
     from do_it.linux.app.state import CONSEQUENCES
 
-    assert f'"Risky acts" to "{CONSEQUENCES["ask"]}" in Do It\'s Settings' in TEST_MODE
+    row = re.search(r'Adw.ComboRow\(title="([^"]+)"[^)]*CONSEQUENCES', (SRC / "linux/app/preferences.py").read_text())[1]
+    told = re.search(r'Tell the user this once[^"]*"([^"]+)"', TEST_MODE)
+    assert told, TEST_MODE
+    words = told[1]
+    assert words.startswith("Sending is off.") and f"In Settings, under {row}, choose" in words, words
+    assert CONSEQUENCES["said"] in words and CONSEQUENCES["ask"] in words, words
+    assert "do not try it again" in TEST_MODE
     assert 'consequences = "ask" in the config' in TEST_MODE and "without the app" in TEST_MODE
     assert "\n" not in TEST_MODE
+
+
+@linux_only
+def test_words_said_while_a_test_mode_card_is_up_end_it_with_the_test_mode_refusal(monkeypatch, tmp_path):
+    from test_confirm import asked
+
+    async def run():
+        async with desk(monkeypatch, tmp_path, consequences="never") as d:
+            work = act(d, SEND)
+            bubble = await asked(d)
+            assert not bubble.answerable
+            d.s.steered(time.monotonic(), "Yes, send it")
+            assert await asyncio.wait_for(work, 5) == [f"{SEND} (denied: {TEST_MODE})"]
+            assert not posted(d, "mouse_down")
+    asyncio.run(run())
 
 
 def assignments(tree):

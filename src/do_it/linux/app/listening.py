@@ -2,12 +2,13 @@
 
 `junk`: what a speech engine makes of a cough, a breath or silence ("Thank you.", "you", "[BLANK_AUDIO]"). It never
 starts a request and never cuts a running batch. `heed`: the words Always listening acts on, after the optional
-"Do it, ..." and, for a new request, a check that the words read as one ("open...", "can you...", "no, ... instead")
-and not as someone talking about something ("she said click..."). `ending`: when the words so far may close the
-utterance early, and when they must wait for more.
+"Do it, ..." and, for a new request, a check that the words read as one ("open...", "can you...", "no, ... instead",
+"why can't you...", "my phone...") and not as someone talking about something ("she said click..."), unless they
+follow Do It's answer. `ending`: when the words so far may close the utterance early, and when they must wait for more.
 
-The request check is English only and looks at the start of the words alone, so it never pulls an act out of the
-middle of a sentence. Words in another script, or with a language other than English set, always pass it.
+The request check is English only and looks at the start of each sentence or clause, so "Yeah, hi. Can you close
+it?" is a request but "he told me to open it" is not. Words in another script, or with a language other than English
+set, always pass it.
 """
 from __future__ import annotations
 
@@ -54,8 +55,8 @@ VERBS = frozenset("""
     view visit wait watch write zoom
 """.split())
 # Said before the request itself: dropped before the request is looked for.
-OPENERS = frozenset({"ok", "okay", "so", "hey", "alright", "now", "then", "and", "also", "um", "uh", "oh", "well",
-                     "yes", "yeah", "just", "hmm", "please"})
+OPENERS = frozenset({"ok", "okay", "so", "hey", "alright", "now", "then", "and", "but", "also", "um", "uh", "oh",
+                     "well", "yes", "yeah", "just", "hmm", "please"})
 # A correction: words that start with one of these always pass.
 CORRECTIONS = frozenset({"no", "nope", "actually", "instead", "wait", "sorry", "not", "don't", "dont", "rather",
                          "stop", "cancel", "undo"})
@@ -68,6 +69,11 @@ AUX = frozenset({"is", "are", "was", "do", "does", "did", "can", "could", "shoul
                  "many", "long", "far", "button", "menu", "tab", "window", "app", "one", "time", "day"})
 ASK = frozenset({"is", "are", "did", "does", "do", "has", "have", "can"})  # "is it done?", "did it work?"
 ASKED = frozenset({"it", "this", "that", "you", "there", "the", "my"})
+# A question to Do It with "you" in it ("why can't you close it?"). Not "you know what I mean?".
+ASKS = WH | ASK | {"could", "would", "will", "should", "can't", "won't", "aren't", "isn't", "doesn't", "didn't",
+                   "couldn't", "wouldn't", "haven't", "hasn't"}
+YOU = frozenset({"you", "your", "you're", "u", "yourself"})
+DEVICES = frozenset({"phone", "mobile", "laptop", "screen", "computer", "desktop", "pc", "tablet"})  # "my phone..."
 POINTERS = frozenset({"the", "that", "this", "those", "these"})  # "the other one", "that one"
 ONES = frozenset({"one", "ones", "button", "link", "tab", "window", "icon", "file", "folder", "item", "row"})
 # Romanised Hindi puts the verb last: "chrome kholo", "neeche scroll karo".
@@ -120,9 +126,18 @@ def _after(said: list[str], start: tuple[str, ...]) -> list[str] | None:
 
 def addressed(text: str, language: str = "en") -> bool:
     """Whether words that would start a new request read as one: an instruction, a question to Do It or a
-    correction. Narration and someone else's words ("she said click the blue one", "and then he left") do not."""
+    correction at the start of any sentence or clause, or words about the user's phone, laptop or screen. Narration
+    and someone else's words ("she said click the blue one", "and then he left") do not."""
     if language not in ("en", "en-IN", "auto") or not text.isascii():
         return True
+    said = words(text)
+    if any(a == "my" and b.removesuffix("'s") in DEVICES for a, b in zip(said, said[1:])):
+        return True
+    return any(_asks(part) for part in [text, *re.split(r"[.!?…;,]+", text)] if words(part))
+
+
+def _asks(text: str) -> bool:
+    """`addressed` for one sentence or clause: what it starts with, once the openers are off."""
     if fastpath.match(text):
         return True
     said = words(text)
@@ -149,6 +164,8 @@ def addressed(text: str, language: str = "en") -> bool:
         return True
     if first in ASK and len(rest) >= 2 and rest[1] in ASKED:
         return True
+    if first in ASKS and any(w in YOU for w in rest):
+        return True
     if first in POINTERS and len(rest) <= 5 and (rest[-1] in ONES or "one" in rest):
         return True
     return rest[-1] in HINDI
@@ -171,11 +188,13 @@ def stopping(text: str) -> bool:
     return " ".join(said) in STOPS
 
 
-def heed(text: str, steering: bool = False, language: str = "en", named: bool = False) -> tuple[str | None, str]:
+def heed(text: str, steering: bool = False, language: str = "en", named: bool = False,
+         following: bool = False) -> tuple[str | None, str]:
     """The words Always listening acts on, and "", or None and why they are ignored. `steering`: a task is running,
-    so the words correct it or are more of what the user dictates, and only the name is required of them. `named`:
-    the user's setting that only words that begin with the app's name count; the name is taken off. Words that only
-    say stop (`stopping`) count without it."""
+    so the words correct it or are more of what the user dictates, and only the name is required of them. `following`:
+    Do It answered a moment ago, so words that do not read as a request are kept too ("the phone window now", "I don't
+    understand"), with why as the second item. `named`: the user's setting that only words that begin with the app's
+    name count; the name is taken off. Words that only say stop (`stopping`) count without it."""
     if named:
         rest = called(text)
         if rest is None and stopping(text):
@@ -187,6 +206,8 @@ def heed(text: str, steering: bool = False, language: str = "en", named: bool = 
         return (rest, "") if (rest := text[m.end():].strip()) else (None, "the name alone")
     if steering or addressed(text, language):
         return text, ""
+    if following:
+        return text, "it follows Do It's answer"
     return None, "it does not read as a request"
 
 

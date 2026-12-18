@@ -5,7 +5,9 @@ import time
 
 from test_reflex_session import rig, run
 from test_server import linux_only
+from test_workspace import ORCA, Hypr, mirror
 
+from do_it.linux.hyprland import Space
 from do_it.linux.launch import Outcome
 
 pytestmark = linux_only
@@ -84,3 +86,41 @@ def test_the_user_speaking_while_the_window_is_awaited_ends_the_wait():
             assert seen[0] - said < 0.1 and r.hand.posted == []
             assert out[1].startswith("press enter (cut")
     run(go)
+
+
+def test_the_user_speaking_while_a_pages_window_is_awaited_ends_the_wait():
+    async def go():
+        async with rig(app=True) as (r, s):
+            s.asked(time.monotonic())
+            await s.call("observe")
+            seen = []
+
+            class Slow(FakeApps):
+                async def open_url(self, url, live=True, alive=lambda: True):
+                    t0 = time.monotonic()
+                    while alive() and time.monotonic() - t0 < 1:
+                        await asyncio.sleep(0.01)
+                    seen.append(time.monotonic())
+                    return Outcome(None, "stopped waiting")
+
+            s.apps = Slow()
+            work = asyncio.create_task(s.call("act", lines=['open "https://example.com/"', 'press enter']))
+            await asyncio.sleep(0.1)
+            said = time.monotonic()
+            s.steered(said, "no, the other one")
+            out = await asyncio.wait_for(work, 2)
+            assert seen[0] - said < 0.1 and r.hand.posted == []
+            assert out[1].startswith("press enter (cut")
+    run(go)
+
+
+def test_the_mirror_strip_on_do_its_workspace_goes_when_the_session_ends():
+    hypr = Hypr([ORCA, mirror()])
+
+    async def go():
+        async with rig(app=True) as (r, s):
+            s.space = Space(hypr.ask, hypr.order)
+            s.space.show()
+            assert hypr.strip is not None
+    run(go)
+    assert hypr.strip is None

@@ -50,7 +50,7 @@ FIRST_FRAME_S = 60.0
 # Claude Code drops a tool call that is silent for 300 s, and an HTTP client may give up after 60.
 REFLEX_REPLY_S = 50.0
 REFLEX_BUSY = "busy: the reflex is still running; observe waits for it to end"
-LOOK_BUDGET_S = 0.04  # reading the controls listed with a look
+LOOK_BUDGET_S = 0.08  # reading the controls listed with a look
 PLACE_BUDGET_S = 0.15  # reading them to place a click by name: the whole window, or no click
 NUMBERS_S = 9.0  # how long the badges of "show numbers" show, and "click 7" means the seventh
 NUMBERED_MAX = 40
@@ -118,7 +118,8 @@ class Session:
             from ..phone import Phone
 
             cfg.protected_apps = list(dict.fromkeys([*cfg.protected_apps, *PHONE_PROTECTED_APPS]))
-            self.phone = Phone(cfg, rules=lambda: self.safeguard.rules, on_touch=self.on_phone_touch, clock=self.clock)
+            self.phone = Phone(cfg, rules=lambda: self.safeguard.rules, on_touch=self.on_phone_touch, clock=self.clock,
+                               on_mirror=self.on_mirror)
         self.authority = Authority(BothHands(self.port, self.phone) if self.phone else self.port)
         self.asker = Asker(self.authority, cfg.confirm_timeout_s)
         self.safeguard = Safeguard(cfg, Record(Path(cfg.data_dir) / "actions.log"))
@@ -139,6 +140,7 @@ class Session:
         self.running = None  # the brain of the batch that is acting
         self.speech_hold = SpeechHold()  # its next line waits while the user's words are made out
         self._apps = None
+        self.space = None  # Do It's own workspace (linux.hyprland.Space), made with the launcher on Hyprland
         self.capturing = asyncio.Lock()  # one start of the capture, whoever asks first
         self.current = None
         self.reflex: Running | None = None
@@ -157,6 +159,7 @@ class Session:
         self.tried = set()  # (signature, window) of act lines that changed nothing on screen in this request
         self.looked = None  # the last screen the model got as a picture in this request
         self.acted_near = None
+        self.placed_near = None
         self.capture = None
         self.transcription = None
         self.display = 0
@@ -742,11 +745,13 @@ class Session:
             out.append("(more not listed)")
         return {"controls": out}
 
-    async def place(self, commands, frame):
+    async def place(self, commands, frame, on=""):
         """Each `click @"Name"` of a batch as the click it is now: at the middle of the one control of that name in the
         window in front, read right before the batch runs, and labelled with the control's own name, so the gate, the
         target-moved check, the press and the pointer treat it as any click. A name that is not one control there
         rejects the line, and so the batch."""
+        if on == "phone" and self.phone is not None:
+            return await asyncio.to_thread(self.phone.place, commands, frame)
         from ..linux.atspi import pick
 
         named = [c for c in commands if isinstance(c, Command) and "control" in c.args]
@@ -880,7 +885,7 @@ class Session:
         if self.reflex:
             self.reflex.cancel("the user said something: read it before going on")
         brain = self.running
-        if not self.authority.steer(started_mono) or brain is None:
+        if not self.authority.steer(started_mono, text) or brain is None:
             return ""
         return brain.cut_note()
 
@@ -944,12 +949,25 @@ class Session:
             await self.label("Paused")
             await self.publish_tasks()
 
+    def on_mirror(self) -> None:
+        """The phone mirror came, went or moved: Do It's workspace keeps its tiled area clear of it. Any thread."""
+        if self.space:
+            try:
+                self.space.sync()
+            except (OSError, RuntimeError):
+                log.warning("could not fit Do It's workspace to the phone mirror", exc_info=True)
+
     async def close(self):
         await self.safeguard.close()
         await self.stop(False)
         await self.live_stop()
         if self.phone:
             self.phone.close()  # our scrcpy server, ffmpeg, the watches and the mirror, by tracked handle
+        if self.space:
+            try:
+                self.space.close()  # the mirror's strip on Do It's workspace
+            except (OSError, RuntimeError):
+                log.warning("could not drop the mirror's strip on Do It's workspace", exc_info=True)
         if self.monitor:
             self.monitor.stop()
         if self.input and hasattr(self.input, "close"):
@@ -1010,8 +1028,10 @@ class Session:
             stack = self.stacked()
             hidden = covered(stack, self.safeguard.rules)
             if self.phone:  # the mirror shows the phone, fenced apps too: the phone is seen only through on="phone"
-                hidden += [(*map(float, c["at"]), *map(float, c["size"])) for c in stack
-                           if c.get("class", "").lower() == "scrcpy"]
+                from ..phone.phone import LABEL_ABOVE  # and its name, drawn just above it
+
+                hidden += [(float(c["at"][0]), float(c["at"][1]) - LABEL_ABOVE, float(c["size"][0]),
+                            float(c["size"][1]) + LABEL_ABOVE) for c in stack if c.get("class", "").lower() == "scrcpy"]
         except Exception:
             return ((0, 0, width, height),)
         sx, sy = width / d.width_pt, height / d.height_pt
@@ -1089,9 +1109,11 @@ class Session:
     def apps(self):
         """`open` and `focus`: the installed apps and the desk's windows, read when asked."""
         if self._apps is None:
+            from ..linux.hyprland import Space
             from ..linux.launch import Apps
 
-            self._apps = Apps(self.cfg.protected_apps, rules=lambda: self.safeguard.rules)
+            self.space = Space.here()
+            self._apps = Apps(self.cfg.protected_apps, rules=lambda: self.safeguard.rules, space=self.space)
         return self._apps
 
     @apps.setter
@@ -1150,7 +1172,9 @@ class Session:
             raise unusable(exc) from None
         f, now = look.frame, look.now
         lost = now.caps.lost()
+        controls = await asyncio.to_thread(phone.listed, f, now) if not look.withheld and not now.refusal else []
         return dict(jpeg=f.b64(), seq=f.seq, label=self.status, mode=self.mode, tasks=await self.call("tasks"),
+                    **({"controls": controls} if controls else {}),
                     phone=dict(app=now.app.named() if now.app else "", size=[f.width, f.height],
                                **({"withheld": look.withheld} if look.withheld else {}),
                                **({"refused": now.refusal.why} if now.refusal else {}),
@@ -1237,6 +1261,7 @@ class Session:
                 self.idle()
                 self.validate_mode(self.mode)
                 self.effect_t = None
+                self.placed_near = None
                 if args.get("unlooked"):  # the user's own words, planned on the screen as it is, not on a look
                     self.shown_seq = None
 
@@ -1251,10 +1276,11 @@ class Session:
                 except asyncio.CancelledError:
                     if asyncio.current_task().cancelling():
                         raise
-                    raise ValueError("interrupted")
+                    cause = self.authority.state.cause  # the mouse, the keyboard, a finger on the phone...
+                    raise ValueError(f"interrupted: {cause.source.value}" if cause else "interrupted")
                 finally:
                     self.acted_t = self.effect_t or self.clock.now()  # a change seen while watching still counts
-                    self.acted_near = None if args.get("on") == "phone" else pointer_target(args["lines"])
+                    self.acted_near = None if args.get("on") == "phone" else (self.placed_near or pointer_target(args["lines"]))
                     await self.label("Listening")
             case "numbers":
                 return await self.show_numbers(args["lines"])

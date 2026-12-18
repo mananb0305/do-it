@@ -7,13 +7,14 @@ import time
 
 import pytest
 
-from do_it.phone._adb import (FOREGROUND_SCRIPT, MARK, NO_ADB, SIZE_SCRIPT, Adb, AdbError, Cancelled, Device,
-                              DeviceState, Ran, Unavailable, finger_down, lines, parse_devices, parse_foreground,
-                              parse_launcher, parse_list_apps, parse_size, parse_touch_node)
+from do_it.phone._adb import (CORNER_SCRIPT, FOREGROUND_SCRIPT, MARK, NAME_SCRIPT, NO_ADB, SIZE_SCRIPT, Adb, AdbError,
+                              Cancelled, Device, DeviceState, Ran, Unavailable, finger_down, lines, parse_devices,
+                              parse_corner, parse_foreground, parse_launcher, parse_list_apps, parse_name,
+                              parse_size, parse_touch_node)
 from do_it.phone._wire import Size
 from do_it.phone.apps import PhoneApp
 from do_it.phone.fakes import (APPS, FINGER_LINES, FORWARD_PORT, GETEVENT_PL, TOUCH_NODE, FakeAdb, FakePhone,
-                               devices_text, foreground_text, list_apps_text, size_text)
+                               corners_text, devices_text, foreground_text, list_apps_text, size_text)
 
 
 # ---- adb devices -l --------------------------------------------------------------------------------------------------
@@ -147,6 +148,57 @@ def test_screen_size_over_fake_adb():
     adb = FakeAdb(FakePhone(), table={f"shell {SIZE_SCRIPT}": size_text(orientation=1)})
     adb.attach("R5CX00FAKE")
     assert adb.screen_size() == Size(3120, 1440)
+
+
+# ---- the phone's name ------------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("device, bluetooth, model, name", [
+    ("Ravi's S26 Ultra", "Galaxy S26 Ultra", "SM-S948B", "Ravi's S26 Ultra"),
+    ("null", "Galaxy S26 Ultra", "SM-S948B", "Galaxy S26 Ultra"),
+    ("null", "", "SM-S948B", "SM-S948B"),
+    ("", "null", "", ""),
+])
+def test_the_name_is_the_users_device_name_else_bluetooth_name_else_model(device, bluetooth, model, name):
+    assert parse_name(f"{device}\n{MARK}\n{bluetooth}\n{MARK}\n{model}\n") == name
+
+
+def test_the_name_over_fake_adb_is_one_shell_call():
+    adb = FakeAdb(FakePhone(name="Ravi's S26 Ultra"))
+    adb.attach("R5CX00FAKE")
+    assert adb.name() == "Ravi's S26 Ultra" and adb.calls == [f"shell {NAME_SCRIPT}"]
+
+
+# ---- the screen's corners --------------------------------------------------------------------------------------------
+# InsetsState.dump's line in `dumpsys window displays` (RoundedCorner#toString, Point#toString), for a 1440 x 3120 panel
+AOSP_CORNERS = ("      mRoundedCorners=RoundedCorners{["
+                "RoundedCorner{position=TopLeft, radius=108, center=Point(108, 108)}, "
+                "RoundedCorner{position=TopRight, radius=108, center=Point(1332, 108)}, "
+                "RoundedCorner{position=BottomRight, radius=108, center=Point(1332, 3012)}, "
+                "RoundedCorner{position=BottomLeft, radius=108, center=Point(108, 3012)}]}\n")
+
+
+@pytest.mark.parametrize("text, share", [
+    (AOSP_CORNERS, 108 / 1440),
+    (corners_text(108, 108, Size(3120, 1440)), 108 / 1440),  # turned: still a share of the shorter side
+    (corners_text(96, 120, Size(1080, 2340)), 120 / 1080),  # top and bottom differ: the larger
+])
+def test_the_corner_is_the_largest_radius_as_a_share_of_the_screens_shorter_side(text, share):
+    assert parse_corner(text) == pytest.approx(share)
+
+
+@pytest.mark.parametrize("text", [
+    corners_text(0),  # NO_ROUNDED_CORNERS: radius=0 at Point(0, 0)
+    "      mRoundedCorners=null\n",
+    "",
+    "cmd: Can't find service: window\n",
+])
+def test_a_phone_that_declares_no_corner_has_none(text):
+    assert parse_corner(text) is None
+
+
+def test_the_corner_over_fake_adb_is_one_shell_call():
+    adb = FakeAdb(FakePhone(), {f"shell {CORNER_SCRIPT}": corners_text(144)})
+    adb.attach("R5CX00FAKE")
+    assert adb.corner() == pytest.approx(144 / 1440) and adb.calls == [f"shell {CORNER_SCRIPT}"]
 
 
 # ---- apps ------------------------------------------------------------------------------------------------------------

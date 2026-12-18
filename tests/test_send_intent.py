@@ -28,6 +28,19 @@ def test_plain_asks_to_send_or_post_count(words):
 
 
 @pytest.mark.parametrize("words", [
+    "send it on my phone",
+    "Send this in WhatsApp on my mobile.",
+    "send it from my phone",
+    "send the message in my phone's WhatsApp",
+    "open the phone screen and send it",
+    "Send it in the group that is open on the phone.",
+])
+def test_the_phone_named_as_the_device_the_send_happens_on_does_not_hold_it(words):
+    """The user drives their phone by voice: "on my phone" says where to send, not where to send it to."""
+    assert send_asked([words]), words
+
+
+@pytest.mark.parametrize("words", [
     "",
     "   ",
     "open Gmail and read my inbox",

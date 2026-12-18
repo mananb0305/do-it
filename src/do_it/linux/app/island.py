@@ -1,4 +1,4 @@
-"""The island on screen: a fixed-size gtk4-layer-shell surface at the bottom centre, a drawn capsule of light frosted
+"""The island on screen: a fixed-size gtk4-layer-shell surface at the bottom centre, a drawn capsule of see-through
 glass that springs between shapes inside it, and a per-frame input region (and blur region) that is exactly the capsule.
 
 The only GTK file of the island. It holds the model (folds News), renders `look(model, now)`, and is the only writer
@@ -18,9 +18,16 @@ Surface (decided, not configurable):
   it gives every surface an effect object and sets its blur region from the widgets whose CSS has `backdrop-filter`,
   rounded by their border-radius. So the canvas holds one such widget, allocated to the drawn capsule each frame and
   snapshotted outside any opacity (under one, GTK sends no region). A second effect object made by us would be a
-  protocol error that ends GTK's connection; the region is GTK's to send. Over the blur: a warm white tint, a white
-  hairline inside the edge, a dark one outside and a soft shadow, so it reads on dark and on white. Where GTK cannot
-  ask for blur (older GTK, not Wayland) the tint is frostier (GLASS_SOLO) so the words still read over a busy screen.
+  protocol error that ends GTK's connection; the region is GTK's to send. Over the blur, liquid glass: a clear tint,
+  a little clearer at the bottom than the top, so the blurred screen shows through, a specular line along the top
+  edge, a rim brightest at the top, light gathered inside it, a hairline outside and a soft shadow carrying the shape.
+  It wears LIGHT glass (a white tint, dark words) or DARK glass (a near-black tint, light words), and a denser tint of
+  either on a split screen (Glass.dense), picked from the screen just around the capsule in the newest captured frame
+  (island.glass: a band read at most every READ_MS, only a new frame, with a gap between the two thresholds, and not
+  for HOLD_S after a change) and cross-faded over glass.SHADE_S, at once with animations off; with no frame, the
+  desktop's own dark or light, read each time the island comes up. Nothing is read while it is hidden. Its words hold
+  4.5:1 in each glass over the dimmest (or brightest) screen it is worn over. Where GTK cannot ask for blur (older
+  GTK, not Wayland) the tint is frosty (Glass.solo) so the words still read over a sharp screen.
 - A Done, an error or a question whose words do not fit their one line (measured with the face's own Pango layout)
   grows into the expanded capsule (motion.capsule_for(shape, screen, lines)), up from the pill's bottom edge, where
   they wrap to model.MAX_LINES. The pointer on the island holds an ending (Hover); a click on an expanded Done or
@@ -43,18 +50,21 @@ from typing import Callable, Sequence
 import cairo
 import gi
 
+gi.require_version("Adw", "1")
 gi.require_version("Gdk", "4.0")
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gsk", "4.0")
 gi.require_version("Graphene", "1.0")
 gi.require_version("Pango", "1.0")
 gi.require_version("PangoCairo", "1.0")
-from gi.repository import Gdk, GLib, Graphene, Gsk, Gtk, Pango, PangoCairo  # noqa: E402
+from gi.repository import Adw, Gdk, GLib, Graphene, Gsk, Gtk, Pango, PangoCairo  # noqa: E402
 
+from ...capture.feed import RawFrame  # noqa: E402
 from ...ink.cursor import ARROW, EDGE as ARROW_EDGE, FILL as ARROW_FILL  # noqa: E402
 from ...island import (Button, Dismiss, Face, Footprint, Hover, IslandBoard, IslandModel, Look, Shape, Tick,  # noqa: E402
                        look, next_wake, reduce)
 from ...island.board import BoardPen  # noqa: E402
+from ...island.glass import Shade, Wear, after, read  # noqa: E402
 from ...island.model import HIDDEN, MAX_LINES, WRAPS, lines  # noqa: E402
 from ...island.motion import (CARD_RADIUS, CARD_W, LINE_H, PILL_H, Capsule, Morph, Rect, Screen,  # noqa: E402
                               capsule_for, fades, surface_origin, surface_size)
@@ -67,66 +77,121 @@ log = logging.getLogger(__name__)
 UNMAP_S = 2.0
 FADE_SAME_SHAPE_S = 0.12
 COUNTDOWN_MS = 100
-GLASS = "#fcfbf8"  # a warm white: the tint over the compositor's blur
-GLASS_BLURRED, GLASS_SOLO = 0.82, 0.94  # its opacity with the compositor's blur behind it, and with none
-RED_GLASS = "#ffdfda"  # "Stopped", for a moment
-INK = "#111111"
+READ_MS = 300  # how often the island looks for a new frame of the screen around it, while it is up
+HOLD_S = 1.5  # a glass just put on stays at least this long, so a video cutting from dark to bright does not blink it
+
+
+@dataclass(frozen=True)
+class Glass:
+    """One glass the island wears: its tint, how clear it is, the light on its edges, and its words' colours."""
+    tint: str
+    stopped: str  # the tint while it says "Stopped", for a moment
+    blurred: tuple[float, float]  # the tint's opacity at the top and bottom edge (light falls from above), blur behind
+    dense: tuple[float, float]  # the same on a split screen, so the words read over both its halves
+    solo: tuple[float, float]  # the same with no blur behind: frosty, so the words read over a sharp screen
+    sheen: float  # white over the top of the glass, where light would catch it
+    glow: float  # white gathering inside the rim all round, as light does in the thick edge of a lens
+    specular: tuple[float, float]  # white lines inside the top and the bottom edge
+    rim: tuple[float, float, float, float]  # the white rim: top, right, bottom, left
+    edge: float  # the dark hairline just outside the rim
+    shadow: tuple[float, float]  # the soft wide shadow and the tight contact one
+    text: str  # the words
+    accent: str  # the named things in the words being said, and Do It's own voice
+
+
+LIGHT = Glass("#f8f8fa", "#ffe4e0", (0.42, 0.36), (0.66, 0.62), (0.97, 0.91), 0.30, 0.35, (0.95, 0.35),
+              (0.80, 0.40, 0.25, 0.40), 0.08, (0.14, 0.10), "#111111", "#0a2472")
+DARK = Glass("#0c0c10", "#5a120c", (0.30, 0.24), (0.72, 0.68), (0.96, 0.90), 0.10, 0.13, (0.60, 0.22),
+             (0.42, 0.22, 0.16, 0.22), 0.35, (0.34, 0.20), "#ffffff", "#b8d0ff")
 RED = "#e5383b"
 MARIGOLD = "#ffc23d"
 GREEN = "#1f9d55"
-ACCENT = "#2f6bff"  # the named things in the words being said, and Do It's own voice
 TEXT_BLUR = 2.5  # px of blur on a face at the very start and end of its cross-fade, so two never read as two
-WRAP_W = CARD_W - 18 - 14  # the expanded capsule's words: its width less the padding left and right (.card, .tall)
+WRAP_W = CARD_W - 22 - 17  # the expanded capsule's words: its width less the padding left and right (.card, .tall)
 
 # `all: unset` on every node first, so the user's gtk.css has nothing to paint on or resize; this provider sits above
-# the user's, so it wins on every property it names.
+# the user's, so it wins on every property it names. Each rule of the light glass has its twin under `.dark`, one class
+# more specific, in the same order.
 CSS = """
 window.do-it-island, window.do-it-island * { all: unset; }
-window.do-it-island .ff-glass { backdrop-filter: blur(20px); border-radius: 20px; }
-window.do-it-island .ff-glass.wide { border-radius: 26px; }
-window.do-it-island .ff-face { padding: 0 6px 0 14px; }
-window.do-it-island .ff-face.card { padding: 14px 14px 12px 18px; }
-window.do-it-island .ff-face.tall { padding: 14px 14px 14px 18px; }
-window.do-it-island .ff-title { color: #111111; font-family: Rubik, sans-serif; font-size: 15px; font-weight: 500; }
-window.do-it-island .ff-detail { color: #48484d; font-family: Rubik, sans-serif; font-size: 15px; }
-window.do-it-island .ff-words { color: #111111; font-family: Rubik, sans-serif; font-size: 15px; }
-window.do-it-island .ff-quiet { color: #55555a; font-weight: 400; }
+window.do-it-island .ff-glass { backdrop-filter: blur(20px); border-radius: 24px; }
+window.do-it-island .ff-glass.wide { border-radius: 32px; }
+window.do-it-island .ff-face { padding: 0 7px 0 17px; }
+window.do-it-island .ff-face.card { padding: 17px 17px 16px 22px; }
+window.do-it-island .ff-face.tall { padding: 17px 17px 17px 22px; }
+window.do-it-island .ff-title { color: $TEXT; font-family: Rubik, sans-serif; font-size: 18px; font-weight: 500; }
+window.do-it-island .ff-detail { color: #2c2c2e; font-family: Rubik, sans-serif; font-size: 18px; }
+window.do-it-island .ff-words { color: $TEXT; font-family: Rubik, sans-serif; font-size: 18px; }
+window.do-it-island .ff-quiet { color: #2c2c2e; font-weight: 400; }
 window.do-it-island .card .ff-detail, window.do-it-island .tall .ff-detail { color: #1d1d1f; line-height: $LINE_Hpx; }
-window.do-it-island .card .ff-title { color: #6e6e73; font-size: 13.5px; }
-window.do-it-island .card .ff-detail { color: #111111; font-size: 16px; font-weight: 500; }
-window.do-it-island .ff-num { color: #6e6e73; font-family: Rubik, sans-serif; font-size: 14px;
+window.do-it-island .card .ff-title { color: #2c2c2e; font-size: 16px; }
+window.do-it-island .card .ff-detail { color: $TEXT; font-size: 19px; font-weight: 500; }
+window.do-it-island .ff-num { color: #2c2c2e; font-family: Rubik, sans-serif; font-size: 17px;
                               font-feature-settings: "tnum"; }
-window.do-it-island .stopped .ff-title { color: #8e1b13; }
-window.do-it-island .stopped .ff-detail { color: rgba(142, 27, 19, 0.78); }
-window.do-it-island .ff-checking { color: #946200; font-family: Rubik, sans-serif; font-size: 14px; font-weight: 500;
+window.do-it-island .stopped .ff-title { color: #4a0a05; }
+window.do-it-island .stopped .ff-detail { color: #4a0a05; }
+window.do-it-island .ff-checking { color: #3d2800; font-family: Rubik, sans-serif; font-size: 17px; font-weight: 500;
                                    animation: ff-shimmer 1.4s ease-in-out infinite; }
-window.do-it-island .ff-dot { min-width: 6px; min-height: 6px; border-radius: 3px; background-color: #1d1d1f;
+window.do-it-island .ff-ink { color: #1d1d1f; }
+window.do-it-island .ff-accent { color: $ACCENT; }
+window.do-it-island label, window.do-it-island .ff-ink, window.do-it-island .ff-accent, window.do-it-island .ff-dot {
+    transition: color 300ms ease-in-out, background-color 300ms ease-in-out; }
+window.do-it-island .ff-dot { min-width: 7px; min-height: 7px; border-radius: 4px; background-color: #1d1d1f;
                               animation: ff-hop 0.9s ease-in-out infinite; }
 window.do-it-island .ff-dot.d2 { animation-delay: 0.12s; }
 window.do-it-island .ff-dot.d3 { animation-delay: 0.24s; }
 @keyframes ff-hop { 0% { opacity: 0.25; } 30% { opacity: 1; } 60% { opacity: 0.25; } 100% { opacity: 0.25; } }
 @keyframes ff-shimmer { 0% { opacity: 0.6; } 50% { opacity: 1; } 100% { opacity: 0.6; } }
-window.do-it-island .ff-checks { color: #5c4300; font-family: Rubik, sans-serif; font-size: 13px; font-weight: 500;
-                                 padding: 1px 8px; border-radius: 9px;
+window.do-it-island .ff-checks { color: #5c4300; font-family: Rubik, sans-serif; font-size: 15.5px; font-weight: 500;
+                                 padding: 1px 10px; border-radius: 11px;
                                  background-image: repeating-linear-gradient(135deg, #ffe7a1 0px, #ffe7a1 6px,
                                                                             #ffd96e 6px, #ffd96e 12px); }
-window.do-it-island .ff-stop { min-width: 28px; min-height: 28px; border-radius: 999px;
+window.do-it-island .ff-stop { min-width: 34px; min-height: 34px; border-radius: 999px;
                                background-color: rgba(0, 0, 0, 0.06);
                                transition: background-color 120ms ease-out, transform 120ms ease-out; }
 window.do-it-island .ff-stop:hover { background-color: rgba(0, 0, 0, 0.11); }
-window.do-it-island .ff-square { min-width: 10px; min-height: 10px; border-radius: 3px; background-color: #ff3b30; }
+window.do-it-island .ff-square { min-width: 12px; min-height: 12px; border-radius: 3.5px; background-color: #ff3b30; }
 window.do-it-island .stopped .ff-stop { background-color: rgba(142, 27, 19, 0.10); }
-window.do-it-island .ff-btn { min-height: 34px; padding: 0 18px; border-radius: 17px;
-                              background-color: rgba(0, 0, 0, 0.06); color: #111111;
-                              font-family: Rubik, sans-serif; font-size: 15px; font-weight: 500;
-                              transition: background-color 120ms ease-out, transform 120ms ease-out; }
-window.do-it-island .ff-btn.small { min-height: 26px; padding: 0 11px; border-radius: 13px; font-size: 13.5px; }
+window.do-it-island .ff-btn { min-height: 40px; padding: 0 22px; border-radius: 20px;
+                              background-color: rgba(0, 0, 0, 0.06); color: $TEXT;
+                              font-family: Rubik, sans-serif; font-size: 18px; font-weight: 500;
+                              transition: background-color 120ms ease-out, color 300ms ease-in-out,
+                                          transform 120ms ease-out; }
+window.do-it-island .ff-btn.small { min-height: 30px; padding: 0 13px; border-radius: 15px; font-size: 16px; }
 window.do-it-island .ff-btn:hover { background-color: rgba(0, 0, 0, 0.10); }
 window.do-it-island .ff-btn.yes { background-color: #ffc23d; color: #241a00; }
 window.do-it-island .ff-btn.yes:hover { background-color: #ffcb57; }
 window.do-it-island .ff-btn:disabled { opacity: 0.45; }
 window.do-it-island .ff-btn:active, window.do-it-island .ff-stop:active { transform: scale(0.96); }
+window.do-it-island.dark .ff-title { color: $DARK_TEXT; }
+window.do-it-island.dark .ff-detail { color: #f2f2f7; }
+window.do-it-island.dark .ff-words { color: $DARK_TEXT; }
+window.do-it-island.dark .ff-quiet { color: #f2f2f7; }
+window.do-it-island.dark .card .ff-detail, window.do-it-island.dark .tall .ff-detail { color: #f2f2f7; }
+window.do-it-island.dark .card .ff-title { color: #f2f2f7; }
+window.do-it-island.dark .card .ff-detail { color: $DARK_TEXT; }
+window.do-it-island.dark .ff-num { color: #f2f2f7; }
+window.do-it-island.dark .stopped .ff-title { color: #ffe3df; }
+window.do-it-island.dark .stopped .ff-detail { color: #ffe3df; }
+window.do-it-island.dark .ff-checking { color: #ffe08a; }
+window.do-it-island.dark .ff-ink { color: #f2f2f7; }
+window.do-it-island.dark .ff-accent { color: $DARK_ACCENT; }
+window.do-it-island.dark .ff-dot { background-color: #f2f2f7; }
+window.do-it-island.dark .ff-stop { background-color: rgba(255, 255, 255, 0.12); }
+window.do-it-island.dark .ff-stop:hover { background-color: rgba(255, 255, 255, 0.18); }
+window.do-it-island.dark .stopped .ff-stop { background-color: rgba(255, 140, 130, 0.16); }
+window.do-it-island.dark .ff-btn { background-color: rgba(255, 255, 255, 0.12); color: $DARK_TEXT; }
+window.do-it-island.dark .ff-btn:hover { background-color: rgba(255, 255, 255, 0.18); }
+window.do-it-island.dark .ff-btn.yes { background-color: #ffc23d; color: #241a00; }
+window.do-it-island.dark .ff-btn.yes:hover { background-color: #ffcb57; }
 """.replace("$LINE_H", f"{LINE_H:g}")  # pinned, so motion's heights for n lines are exact whatever the font
+for _token, _value in (("$DARK_TEXT", DARK.text), ("$DARK_ACCENT", DARK.accent), ("$TEXT", LIGHT.text),
+                       ("$ACCENT", LIGHT.accent)):
+    CSS = CSS.replace(_token, _value)
+
+
+# The newest captured frame of the screen and the monitor it shows (global logical px), or None when there is none.
+Backdrop = Callable[[], "tuple[RawFrame, Rect] | None"]
 
 
 @dataclass(frozen=True)
@@ -178,10 +243,15 @@ def compositor_blur(display) -> bool:
     return display is not None and display.__gtype__.name == "GdkWaylandDisplay" and Gtk.check_version(4, 24, 0) is None
 
 
-def markup(shown: Look, apps: frozenset[str]) -> str:
-    """The words being said (the tail Listening shows) as Pango markup, the named things in ACCENT, judged on all that
-    was said (words.tail_spans)."""
-    return "".join(f'<span foreground="{ACCENT}">{GLib.markup_escape_text(piece)}</span>' if named
+def desktop_dark() -> bool:
+    """The desktop asks apps to be dark: the glass when there is no frame of the screen to read."""
+    return Adw.StyleManager.get_default().get_dark()
+
+
+def markup(shown: Look, apps: frozenset[str], accent: str = LIGHT.accent) -> str:
+    """The words being said (the tail Listening shows) as Pango markup, the named things in `accent`, judged on all
+    that was said (words.tail_spans)."""
+    return "".join(f'<span foreground="{accent}">{GLib.markup_escape_text(piece)}</span>' if named
                    else GLib.markup_escape_text(piece) for piece, named in tail_spans(shown.detail, shown.heard, apps))
 
 
@@ -189,15 +259,17 @@ def markup(shown: Look, apps: frozenset[str]) -> str:
 class _Bars(Gtk.DrawingArea):
     """Five rounded bars at the left of the pill: the mic's level, highest in the middle and easing down after the
     voice drops (a quick rise, a slower fall, never a jitter); five low dots when the mic is open and quiet; Do It's
-    own voice as five still ones in ACCENT. Redrawn only when the level moves (Voice news, at most ~20 a second)."""
+    own voice as five still ones in the accent. Redrawn only when the level moves (Voice news, at most ~20 a second)
+    and when the glass changes (their colour is the CSS's)."""
 
     SHAPE = (0.5, 0.78, 1.0, 0.78, 0.5)
     WOBBLE = (0.92, 1.0, 0.86, 1.0, 0.9, 0.97, 0.88)  # a little life between the bars, stepped once per new level
     RISE, FALL = 0.65, 0.22  # how much of the way to a new level one update goes, up and down
 
-    def __init__(self, level: float | None, colour: str = "#1d1d1f") -> None:
-        super().__init__(content_width=22, content_height=18, valign=Gtk.Align.CENTER)
-        self.colour, self.level, self.step = _rgba(colour), 0.0, 0
+    def __init__(self, level: float | None, accent: bool = False) -> None:
+        super().__init__(content_width=26, content_height=22, valign=Gtk.Align.CENTER)
+        self.add_css_class("ff-accent" if accent else "ff-ink")
+        self.level, self.step = 0.0, 0
         self.still = level is None
         self.set_level(level)
         self.set_draw_func(self._draw)
@@ -217,9 +289,10 @@ class _Bars(Gtk.DrawingArea):
         return [min(1.0, s * self.level * self.WOBBLE[(i + self.step) % n]) for i, s in enumerate(self.SHAPE)]
 
     def _draw(self, _area, cr, w, h) -> None:
-        bar, gap = 2.6, 1.9
+        bar, gap = 3.1, 2.3
         x0 = (w - (5 * bar + 4 * gap)) / 2
-        cr.set_source_rgba(self.colour.red, self.colour.green, self.colour.blue, 1)
+        c = self.get_color()
+        cr.set_source_rgba(c.red, c.green, c.blue, 1)
         cr.set_line_width(bar)
         cr.set_line_cap(cairo.LineCap.ROUND)
         for i, v in enumerate(self.heights()):
@@ -233,8 +306,9 @@ class _Badge(Gtk.DrawingArea):
     """The one glyph at the left of a face: Do It's own pointer arrow, a check, a square, two bars, ! or ?."""
 
     def __init__(self, face: Face) -> None:
-        super().__init__(content_width=22, content_height=22, valign=Gtk.Align.CENTER)
+        super().__init__(content_width=26, content_height=26, valign=Gtk.Align.CENTER)
         self.face = face
+        self.add_css_class("ff-ink")
         self.set_draw_func(self._draw)
 
     def _draw(self, _area, cr, w, h) -> None:
@@ -255,7 +329,8 @@ class _Badge(Gtk.DrawingArea):
                 _round_rect(cr, cx - 4.5, cy - 4.5, 9, 9, 2)
                 cr.fill()
             case Face.PAUSED:
-                cr.set_source_rgba(*_rgb("#1d1d1f"), 1)
+                c = self.get_color()
+                cr.set_source_rgba(c.red, c.green, c.blue, 1)
                 _round_rect(cr, cx - 4.5, cy - 5, 3.4, 10, 1.2)
                 _round_rect(cr, cx + 1.1, cy - 5, 3.4, 10, 1.2)
                 cr.fill()
@@ -321,15 +396,16 @@ class _Face(Gtk.Box):
     """One look's content, laid out at its capsule's settled size: badge, title and one ellipsized line (never widens
     anything), n/m or a count in tabular figures, buttons. Buttons never take focus; Yes/No wake at look.live_from.
     `lines` > 0: the expanded layout, the words wrapped under the title (a pill's turns `tall`); a click on a tall face
-    calls `dismiss`. Listening with words shows only the words, the named things in ACCENT (`apps`: this desk's app
+    calls `dismiss`. Listening with words shows only the words, the named things in `accent` (`apps`: this desk's app
     names); with none yet, a quiet "Listening"."""
 
     def __init__(self, shown: Look, intents: Intents, clock: Callable[[], float], lines: int = 0,
-                 dismiss: Callable[[], None] = lambda: None, apps: frozenset[str] = frozenset()) -> None:
+                 dismiss: Callable[[], None] = lambda: None, apps: frozenset[str] = frozenset(),
+                 accent: str = LIGHT.accent) -> None:
         card, tall = shown.shape is Shape.CARD, shown.shape is Shape.PILL and lines > 0
         super().__init__(orientation=Gtk.Orientation.VERTICAL if card or tall else Gtk.Orientation.HORIZONTAL,
-                         spacing=8 if card or tall else 10)
-        self.look, self.clock, self.intents, self.apps = shown, clock, intents, apps
+                         spacing=10 if card or tall else 12)
+        self.look, self.clock, self.intents, self.apps, self.accent = shown, clock, intents, apps, accent
         self.add_css_class("ff-face")
         self.detail: Gtk.Label | None = None
         self.bars: _Bars | None = None
@@ -355,7 +431,7 @@ class _Face(Gtk.Box):
     # ---- layouts
     def _mark(self, shown: Look) -> Gtk.Widget:
         if shown.face is Face.THINKING:
-            dots = Gtk.Box(spacing=4, valign=Gtk.Align.CENTER)
+            dots = Gtk.Box(spacing=5, valign=Gtk.Align.CENTER)
             for i in (1, 2, 3):
                 dot = Gtk.Box()
                 dot.add_css_class("ff-dot")
@@ -364,13 +440,13 @@ class _Face(Gtk.Box):
             return dots
         if shown.face in (Face.LISTENING, Face.DOT, Face.SPEAKING):
             speaking = shown.face is Face.SPEAKING
-            self.bars = _Bars(None if speaking else shown.level or 0.0, ACCENT if speaking else "#1d1d1f")
+            self.bars = _Bars(None if speaking else shown.level or 0.0, accent=speaking)
             return self.bars
         return _Badge(shown.face)
 
     def _pill(self, shown: Look, tall: bool) -> None:
         """One row; `tall`: that row (its height pinned, motion.TALL_H counts on it) with the words wrapped under it."""
-        row = Gtk.Box(spacing=10, height_request=26) if tall else self
+        row = Gtk.Box(spacing=12, height_request=30) if tall else self
         row.append(self._mark(shown))
         if shown.face is Face.DOT:
             self.set_halign(Gtk.Align.CENTER)
@@ -378,7 +454,7 @@ class _Face(Gtk.Box):
             return
         if shown.face is Face.LISTENING and shown.detail:
             self.detail = _label("", "ff-words", expand=True)
-            self.detail.set_markup(markup(shown, self.apps))
+            self.detail.set_markup(markup(shown, self.apps, self.accent))
             self.detail.set_ellipsize(Pango.EllipsizeMode.START)  # the words just said stay in sight
             row.append(self.detail)
         else:
@@ -403,14 +479,14 @@ class _Face(Gtk.Box):
         if Button.STOP in shown.buttons:
             row.append(self._stop())
         elif not tall:
-            row.append(Gtk.Box(width_request=5))
+            row.append(Gtk.Box(width_request=6))
         if tall:
             self.append(row)
             self.detail = _label(shown.detail, "ff-detail", wrap=True)
             self.append(self.detail)
 
     def _card(self, shown: Look, wrap: bool) -> None:
-        head = Gtk.Box(spacing=10)
+        head = Gtk.Box(spacing=12)
         head.append(_Badge(shown.face))
         head.append(_label(shown.title, "ff-title", expand=True))
         if shown.checks_off:
@@ -418,8 +494,9 @@ class _Face(Gtk.Box):
         self.append(head)
         self.detail = _label(shown.detail, "ff-detail", wrap=wrap)
         self.append(self.detail)
-        row = Gtk.Box(spacing=8, valign=Gtk.Align.END, vexpand=True)
-        self.countdown = Gtk.DrawingArea(content_height=3, hexpand=True, valign=Gtk.Align.CENTER)
+        row = Gtk.Box(spacing=10, valign=Gtk.Align.END, vexpand=True)
+        self.countdown = Gtk.DrawingArea(content_height=4, hexpand=True, valign=Gtk.Align.CENTER)
+        self.countdown.add_css_class("ff-ink")
         self.countdown.set_draw_func(self._draw_countdown)
         row.append(self.countdown)
         for yes in (False, True):
@@ -474,9 +551,15 @@ class _Face(Gtk.Box):
         if self.num is not None:
             self.num.set_label(self._number(shown))
         if self.detail is not None and shown.face is Face.LISTENING:
-            self.detail.set_markup(markup(shown, self.apps))
+            self.detail.set_markup(markup(shown, self.apps, self.accent))
         if self.bars is not None and shown.face is not Face.SPEAKING:
             self.bars.set_level(shown.level)
+
+    def reshade(self, accent: str) -> None:
+        """The glass changed: the named things in the words being said take its accent (the rest follow the CSS)."""
+        self.accent = accent
+        if self.detail is not None and self.look.face is Face.LISTENING and self.look.detail:
+            self.detail.set_markup(markup(self.look, self.apps, accent))
 
     def _wake(self) -> bool:
         for b in self.answers:
@@ -489,12 +572,13 @@ class _Face(Gtk.Box):
             self.countdown.queue_draw()
         return GLib.SOURCE_CONTINUE
 
-    def _draw_countdown(self, _area, cr, w, h) -> None:
+    def _draw_countdown(self, area, cr, w, h) -> None:
         if not self.look.countdown:
             return
         shown, deadline = self.look.countdown
         left = max(0.0, min(1.0, (deadline - self.clock()) / max(0.001, deadline - shown)))
-        cr.set_source_rgba(0, 0, 0, 0.07)
+        c = area.get_color()
+        cr.set_source_rgba(c.red, c.green, c.blue, 0.10)
         _round_rect(cr, 0, 0, w, h, h / 2)
         cr.fill()
         if w * left >= h:
@@ -511,9 +595,11 @@ class _Face(Gtk.Box):
 # --------------------------------------------------------------------- canvas
 class _Canvas(Gtk.Widget):
     """The whole surface: draws the capsule with GSK nodes and the faces inside its rounded clip. The glass, from the
-    bottom up: a soft wide shadow and a tight contact one (outside the capsule only), the tint, a faint sheen on the
-    top half where light would catch it, the faces, a white hairline just inside the edge and a dark one just outside
-    it (so white glass still has an edge on a white page)."""
+    bottom up: a soft wide shadow and a tight contact one (outside the capsule only), the tint falling from top to
+    bottom, a faint sheen on the top half where light would catch it, the faces, a bright specular line inside the top
+    edge and a fainter one inside the bottom, a white rim brightest at the top, and a dark hairline just outside it (so
+    white glass still has an edge on a white page). Each is the light glass's or the dark's, or between the two while
+    one fades into the other."""
 
     def __init__(self, view: "_View") -> None:
         super().__init__()
@@ -549,15 +635,23 @@ class _Canvas(Gtk.Widget):
         rr.init_from_rect(rect, c.radius)
         if self.glass.get_child_visible():
             self.snapshot_child(self.glass, s)  # outside the opacity, or GTK asks for no blur
+        d, dense = v.shade.at(v.clock())
+
+        def lerp(light: float, dark: float) -> float:
+            return light + (dark - light) * d
+
         s.push_opacity(c.alpha)
-        s.append_outset_shadow(rr, _rgba("#000000", 0.11), 0, 6, 0, 18)
-        s.append_outset_shadow(rr, _rgba("#000000", 0.10), 0, 1, 0, 2.5)
+        s.append_outset_shadow(rr, _rgba("#000000", lerp(LIGHT.shadow[0], DARK.shadow[0])), 0, 8, 0, 20)
+        s.append_outset_shadow(rr, _rgba("#000000", lerp(LIGHT.shadow[1], DARK.shadow[1])), 0, 1, 0, 3)
         s.push_rounded_clip(rr)
-        s.append_color(v.fill(), rect)
-        sheen = min(local.h / 2, 24.0)
+        top, bottom = v.fill(d, dense)
+        s.append_linear_gradient(rect, Graphene.Point().init(0, local.y), Graphene.Point().init(0, local.y + local.h),
+                                 [_stop(0.0, top), _stop(1.0, bottom)])
+        sheen = min(local.h / 2, 28.0)
         s.append_linear_gradient(_rect(Rect(local.x, local.y, local.w, sheen)),
                                  Graphene.Point().init(0, local.y), Graphene.Point().init(0, local.y + sheen),
-                                 [_stop(0.0, "#ffffff", 0.28), _stop(1.0, "#ffffff", 0.0)])
+                                 [_stop(0.0, _rgba("#ffffff", lerp(LIGHT.sheen, DARK.sheen))),
+                                  _stop(1.0, _rgba("#ffffff", 0.0))])
         animated = v._animated()
         for face, alpha in v.alphas():
             if alpha > 0.005:
@@ -569,17 +663,21 @@ class _Canvas(Gtk.Widget):
                 if blur > 0.05:
                     s.pop()
                 s.pop()
+        s.append_inset_shadow(rr, _rgba("#ffffff", lerp(LIGHT.glow, DARK.glow)), 0, 0, 0, 10)
+        line, through = (_rgba("#ffffff", lerp(*pair)) for pair in zip(LIGHT.specular, DARK.specular))
+        s.append_inset_shadow(rr, line, 0, 1.5, 0, 1)  # the specular line along the top
+        s.append_inset_shadow(rr, through, 0, -1, 0, 1)  # light coming through the bottom edge
         s.pop()
-        s.append_border(rr, [1.0] * 4, [_rgba("#ffffff", 0.55)] * 4)
+        s.append_border(rr, [1.0] * 4, [_rgba("#ffffff", lerp(*pair)) for pair in zip(LIGHT.rim, DARK.rim)])
         out = Gsk.RoundedRect()
         out.init_from_rect(_rect(local.grown(1)), c.radius + 1)
-        s.append_border(out, [1.0] * 4, [_rgba("#000000", 0.06)] * 4)
+        s.append_border(out, [1.0] * 4, [_rgba("#000000", lerp(LIGHT.edge, DARK.edge))] * 4)
         s.pop()
 
 
-def _stop(offset: float, hex_: str, alpha: float) -> Gsk.ColorStop:
+def _stop(offset: float, colour: Gdk.RGBA) -> Gsk.ColorStop:
     stop = Gsk.ColorStop()
-    stop.offset, stop.color = offset, _rgba(hex_, alpha)
+    stop.offset, stop.color = offset, colour
     return stop
 
 
@@ -606,6 +704,11 @@ class _View:
         self.apps: frozenset[str] = frozenset()  # this desk's app names, for the words being said (read off-thread)
         self.blur = compositor_blur(Gdk.Display.get_default())
         self.blurred: tuple[int, int, int, int] | None = None  # the glass widget's rect, surface-local
+        self.backdrop: Backdrop = lambda: None
+        self.shade = Shade(Wear(desktop_dark()))
+        self.turned = -math.inf  # when the screen last turned the glass
+        self.seen: int | None = None  # the frame read last
+        self.reads = 0
         self.place(screen)
 
     # ---- geometry (local = surface coordinates)
@@ -627,15 +730,20 @@ class _View:
         out, inn = self._fades(self.clock())
         return [(f, a) for f, a in ((self.old, out), (self.new, inn)) if f is not None]
 
-    def fill(self) -> Gdk.RGBA:
-        """The glass's tint: soft red while it says Stopped, warm white otherwise, blended as the faces cross; lighter
-        when the compositor blurs what is behind it, frostier when it does not."""
-        alpha = GLASS_BLURRED if self.blur else GLASS_SOLO
+    def fill(self, dark: float, dense: float) -> tuple[Gdk.RGBA, Gdk.RGBA]:
+        """The tint at the top and the bottom edge, `dark` of the way from the light glass to the dark one and `dense`
+        of the way from the clear one to the dense one: soft red while it says Stopped, blended as the faces cross;
+        frosty when the compositor does not blur what is behind it."""
+        t = self._fades(self.clock())[1] if self.old is not None else 1.0
 
-        def colour(face: _Face | None) -> Gdk.RGBA:
-            return _rgba(RED_GLASS if face is not None and face.look.face is Face.STOPPED else GLASS, alpha)
+        def tint(glass: Glass, edge: int) -> Gdk.RGBA:
+            clear, thick = glass.blurred[edge], glass.dense[edge]
+            alpha = clear + (thick - clear) * dense if self.blur else glass.solo[edge]
+            was, now = (_rgba(glass.stopped if f is not None and f.look.face is Face.STOPPED else glass.tint, alpha)
+                        for f in (self.old, self.new))
+            return _mix(was, now, t)
 
-        return _mix(colour(self.old), colour(self.new), self._fades(self.clock())[1] if self.old is not None else 1.0)
+        return tuple(_mix(tint(LIGHT, edge), tint(DARK, edge), dark) for edge in (0, 1))
 
     def _fades(self, now: float) -> tuple[float, float]:
         t0, morphing = self.fade
@@ -647,6 +755,52 @@ class _View:
     def _animated(self) -> bool:
         return bool(Gtk.Settings.get_default().get_property("gtk-enable-animations"))
 
+    # ---- which glass
+    def wear(self, glass: Wear, now: float | None) -> None:
+        """Into `glass`: cross-faded from `now`, or at once (None)."""
+        self.shade = self.shade.toward(glass, now)
+        if self.window is None:
+            return
+        (self.window.add_css_class if glass.dark else self.window.remove_css_class)("dark")
+        for face in self.faces():
+            face.reshade(self.glass.accent)
+        self._run()
+
+    @property
+    def glass(self) -> Glass:
+        return DARK if self.shade.wear.dark else LIGHT
+
+    def read(self) -> None:
+        """The glass for the screen around the capsule, if there is a frame of it not read yet. With no frame, or none
+        of it in sight, the glass stays as it is."""
+        if (found := self.backdrop()) is None or found[0].seq == self.seen:
+            return
+        frame, area = found
+        self.seen = frame.seq
+        around = read(frame.pixels, frame.width, frame.height, area, self.target.rect)
+        if around is not None and (glass := after(self.shade.wear, around)) != self.shade.wear:
+            self.turned = self.clock()
+            self.wear(glass, self.turned if self._animated() else None)
+
+    def _read(self) -> bool:
+        if self.clock() - self.turned >= HOLD_S:
+            self.read()
+        return GLib.SOURCE_CONTINUE
+
+    def _dress(self) -> None:
+        """Coming up from hidden: straight into the right glass, and a look at the screen every READ_MS from here on."""
+        self.seen = None
+        self.wear(Wear(desktop_dark()), None)
+        self.read()
+        self.shade = Shade(self.shade.wear)  # nothing was on the screen to fade from
+        if not self.reads:
+            self.reads = GLib.timeout_add(READ_MS, self._read)
+
+    def _undress(self) -> None:
+        if self.reads:
+            GLib.source_remove(self.reads)
+            self.reads = 0
+
     # ---- what it shows
     def show(self, shown: Look, now: float) -> None:
         """A new look. Capsule changed (shape, or words that need the expanded one) -> morph toward it; the new face is
@@ -657,6 +811,7 @@ class _View:
         if self.new is not None and before.shape is shown.shape and self.new.same_but_numbers(shown):
             self.new.update(shown)
             return
+        up = shown.face is not Face.HIDDEN and (self.window is None or not self.window.get_visible())
         if shown.face is not Face.HIDDEN:
             self._map()
         if self.window is None:
@@ -675,12 +830,15 @@ class _View:
         else:
             self.fade = (now, False)
         self.canvas.queue_allocate()
+        if up:
+            self._dress()
         self._run()
 
     def _face(self, shown: Look) -> tuple[_Face, Capsule]:
         """The face for `shown` and its capsule: compact, unless its words do not fit the compact face's one line (its
         own Pango layout says, so any script and any URL measure true); then expanded, sized to the lines they take."""
-        face = self._place(_Face(shown, self.intents, self.clock, apps=self.apps), capsule_for(shown.shape, self.screen))
+        face = self._place(_Face(shown, self.intents, self.clock, apps=self.apps, accent=self.glass.accent),
+                           capsule_for(shown.shape, self.screen))
         if shown.face not in WRAPS or face.detail is None:
             return face, capsule_for(shown.shape, self.screen)
         w, h = round(face.rect.w), round(face.rect.h)
@@ -738,6 +896,7 @@ class _View:
         self.unmap = 0
         if self.look.face is Face.HIDDEN and self.window is not None:
             self.window.set_visible(False)
+            self._undress()
             self.drawn = None
             if self.hovered:
                 self._hover(False)  # no surface, no pointer on it: an ending to come must not wait for a leave
@@ -771,7 +930,7 @@ class _View:
         if self.canvas is not None:
             self.canvas.queue_draw()
         fading = self._fades(now) != (0.0, 1.0)
-        moving = not self.morph.settled(now) or fading
+        moving = not self.morph.settled(now) or fading or not self.shade.settled(now)
         if not moving:
             if self.old is not None:
                 self._drop(self.old)
@@ -826,6 +985,7 @@ class _View:
             self._drop(f)
         self.old = self.new = None
         self.blurred = None
+        self._undress()
         if self.window is not None:
             self.window.destroy()
             self.window = None
@@ -843,8 +1003,10 @@ class Island:
 
     def __init__(self, layer_shell, intents: Intents, screen: Callable[[], Screen | None],
                  clock: Callable[[], float] = time.monotonic,
-                 surface_factory: Callable[[Screen], Gtk.Window] | None = None) -> None:
-        """`surface_factory`: tests and stills on Broadway (no layer-shell) pass a plain Gtk.Window maker."""
+                 surface_factory: Callable[[Screen], Gtk.Window] | None = None,
+                 backdrop: Backdrop = lambda: None) -> None:
+        """`surface_factory`: tests and stills on Broadway (no layer-shell) pass a plain Gtk.Window maker. `backdrop`:
+        the newest frame of the screen, which picks the glass."""
         self.on_look: Callable[[Look], None] = lambda shown: None
         self.clock, self._screen = clock, screen
         self._board, pen = IslandBoard.open()
@@ -856,6 +1018,7 @@ class Island:
         self._view = _View(make, pen, where, clock, intents) if make and where else None
         if self._view is not None:
             self._view.tell = lambda item: self.fold([(self.clock(), item)])
+            self._view.backdrop = backdrop
         if make and where:
             css = Gtk.CssProvider()
             css.load_from_string(CSS)
@@ -879,6 +1042,11 @@ class Island:
     @property
     def look(self) -> Look:
         return self._look
+
+    @property
+    def glass(self) -> Glass:
+        """The glass it wears, for Do It's other surfaces to match."""
+        return self._view.glass if self._view else LIGHT
 
     @property
     def window(self) -> Gtk.Window | None:

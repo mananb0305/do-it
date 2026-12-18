@@ -97,6 +97,35 @@ def test_an_unchanged_target_is_clicked():
     run(go)
 
 
+def test_an_animating_preview_under_the_target_does_not_block_a_click():
+    import threading
+
+    async def go():
+        async with rig(app=True) as (r, s):
+            await looked(r, s)
+            stop = threading.Event()
+            shades = ((40, 120, 220), (220, 80, 60), (60, 200, 90), (200, 180, 40))
+
+            def play():
+                i = 0
+                while not stop.is_set():
+                    r.things = [(40, 40, 60, 60, shades[i % len(shades)])]
+                    r.show()
+                    i += 1
+                    stop.wait(0.015)
+
+            player = threading.Thread(target=play, daemon=True)
+            player.start()
+            try:
+                await until(lambda: r.feed.seq >= 5, "not enough frames")
+                assert await s.call("act", lines=["click 70 70 right"]) == ["click 70 70 right (ok)"]
+                assert r.hits == 1
+            finally:
+                stop.set()
+                player.join(2)
+    run(go)
+
+
 def test_a_hover_tint_and_a_blinking_caret_are_not_a_move():
     async def go():
         async with rig(app=True) as (r, s):

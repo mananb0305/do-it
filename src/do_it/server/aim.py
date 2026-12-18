@@ -22,7 +22,7 @@ from PIL import Image
 
 from ..act.mapping import Mapping
 from ..commands import MUTATING
-from .confirm import anchor_of, shot_box, target_box, target_changed
+from .confirm import STRONG, anchor_of, shot_box, target_box, target_changed
 
 FRESH_S = 0.05  # a feed frame this new is the screen now; an older one from a polled backend is taken again
 CLICKS = ("click", "double")
@@ -88,13 +88,31 @@ class Aim:
             with Image.open(BytesIO(frame.jpeg)) as im:
                 self._frame, self._image, self._pointer = frame, im.convert("RGB"), pointer
         before = np.asarray(self._image.crop(box), dtype=np.int16)
-        after = np.frombuffer(now.pixels, np.uint8).reshape(now.height, now.width, 4)[box[1]:box[3], box[0]:box[2], :3]
+        after = np.frombuffer(now.pixels, np.uint8).reshape(now.height, now.width, 4)[box[1]:box[3], box[0]:box[2], :3].astype(np.int16)
         ignore = [shot_box(m, r) for r in [*mine, self._pointer, pointer] if r]
-        if not target_changed(before, after.astype(np.int16), box, ignore):
+        animating = _animating_mask(feed.recent(), now, after, box)
+        if not target_changed(before, after, box, ignore, mask=animating):
             self.mark = self.mark or now  # this click is the batch's first act
             return False
         snap(s.capture)  # the next look shows the change, even one the capture gate would hold until its heartbeat
         return True
+
+
+def _crop_rgb(raw, box: tuple[int, int, int, int]) -> np.ndarray:
+    return np.frombuffer(raw.pixels, np.uint8).reshape(raw.height, raw.width, 4)[box[1]:box[3], box[0]:box[2], :3].astype(np.int16)
+
+
+def _animating_mask(recent: list, now, after: np.ndarray, box: tuple[int, int, int, int]) -> np.ndarray | None:
+    """Pixels inside `box` that changed in 2+ consecutive transitions before/into `now` (e.g. a live video
+    thumbnail in a bin), so previews do not block clicks while one-time UI shifts still do."""
+    same = [f for f in recent if (f.width, f.height) == (now.width, now.height)]
+    if len(same) < 3 or same[-1] is not now:
+        return None
+    crops = [_crop_rgb(f, box) for f in same[:-1]] + [after]
+    counts = np.zeros(after.shape[:2], dtype=np.int16)
+    for a, b in zip(crops, crops[1:]):
+        counts += (np.abs(a - b).max(axis=2) > STRONG)
+    return counts >= 2
 
 
 def snap(capture) -> None:

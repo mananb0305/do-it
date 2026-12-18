@@ -28,16 +28,19 @@ from ..commands import Command
 from ..control import Lease
 from ._adb import Adb, Cancelled, Unavailable
 from ._link import Link
-from ._wire import (ANDROID_KEYS, ANDROID_META, DOWN, INJECT_TEXT_MAX, KEY_DOWN, KEY_UP, MOVE, UP, Key, Paste, Size,
-                    Text, Touch)
+from ._wire import ANDROID_KEYS, ANDROID_META, DOWN, KEY_DOWN, KEY_UP, MOVE, UP, Key, Paste, Size, Touch
 
 DRAG_MS = 300  # a drag with no `ms`: long enough that a slider or a trim handle follows the finger
 DRAG_STEP_MS = 16  # one MOVE per frame of a 60 Hz panel
-SWIPE_PX_PER_LINE = 40  # `scroll X Y DX DY`: the finger travels this many pixels per line, against the content
+MIN_SWIPE_PX = 40  # `scroll X Y DX DY`: the finger travels DX, DY against the content, and at least this far: never a tap
 SWIPE_MS = 250
 TAP_GAP_MS = 80  # between the taps of a double or triple tap
 LONG_PRESS_MS = 600
 POINTER_VERBS = {"move", "click", "double", "drag", "scroll"}
+CONTROLS = frozenset({"control", "rightcontrol"})
+# Ctrl+A on the phone, pressed with the Ctrl the model holds: to the end of the text, then select back to its start.
+# Some apps ignore the Ctrl+A shortcut, but every text field moves and selects with these keys, as it takes Backspace.
+SELECT_ALL = (("end",), ("shift", "home"))
 NO_UNICODE = ("this phone link types plain letters only (the full link to the phone is down): Hindi, emoji and other "
               "non-ASCII text cannot be typed now")
 NO_HOLD = ("this phone link cannot hold a finger down (the full link to the phone is down): tap, drag and scroll "
@@ -54,8 +57,8 @@ def plan_phone(cmd: Command, mapping: Mapping | None, held: HeldState, mod_hold_
       double X Y         two taps 80 ms apart
       hold/release mouse mouse_down / mouse_up                 (hold, wait, release = a long press)
       drag X1 Y1 X2 Y2   mouse_down, mouse_drag every DRAG_STEP_MS over `ms` (default DRAG_MS), mouse_up
-      scroll X Y DX DY   a swipe from X Y against the content's direction, as a drag of 250 ms
-      type "t"           unicode events (the backend chooses keys or a paste)
+      scroll X Y DX DY   a swipe from X Y against the content's direction, as a drag of 250 ms (`swiped`)
+      type "t"           unicode events (PhoneBackend pastes each whole; AdbHands types plain text)
       press KEY[+KEY]    key_down/key_up by act/keys names (the backend maps them with _wire.ANDROID_KEYS)
       wait MS            sleep
       move X Y           mouse_move (no touch: it is where `hold mouse` presses), or mouse_drag while a finger is
@@ -80,9 +83,8 @@ def plan_phone(cmd: Command, mapping: Mapping | None, held: HeldState, mod_hold_
     if v == "drag":
         return _swipe(mapping.to_global(a["x1"], a["y1"]), mapping.to_global(a["x2"], a["y2"]), a.get("ms", DRAG_MS))
     if v == "scroll":
-        x, y = a["x"], a["y"]
-        to = (x - _lines(a["dx"]) * SWIPE_PX_PER_LINE, y - _lines(a["dy"]) * SWIPE_PX_PER_LINE)
-        return _swipe(mapping.to_global(x, y), mapping.to_global(*to), SWIPE_MS)
+        s = swiped(cmd).args
+        return _swipe(mapping.to_global(s["x1"], s["y1"]), mapping.to_global(s["x2"], s["y2"]), SWIPE_MS)
     if v == "move":
         at = mapping.to_global(a["x"], a["y"])
         return [OSEvent("mouse_drag" if held.button else "mouse_move", *at)]
@@ -110,10 +112,17 @@ def plan_adb(cmd: Command, mapping: Mapping | None, held: HeldState, mod_hold_ms
     return out
 
 
-def _lines(d: float) -> int:
-    """Pixels the content should move -> whole lines, at least one each way (act/events.py's rounding)."""
-    n = round(d / SWIPE_PX_PER_LINE)
-    return n or (0 if not d else 1 if d > 0 else -1)
+def swiped(cmd: Command) -> Command:
+    """`scroll X Y DX DY` as the drag a finger makes on the phone: from X Y, DX and DY against the content (scrolling
+    down moves the finger up), at least MIN_SWIPE_PX on each axis that scrolls. The planner sends it, and the gate
+    clears it, as this drag. Mapping.to_global holds its end to the picture's edge."""
+    a = cmd.args
+    return replace(cmd, verb="drag", args={"x1": a["x"], "y1": a["y"], "x2": a["x"] - _length(a["dx"]),
+                                           "y2": a["y"] - _length(a["dy"])})
+
+
+def _length(d: float) -> float:
+    return 0 if not d else d if abs(d) >= MIN_SWIPE_PX else MIN_SWIPE_PX if d > 0 else -MIN_SWIPE_PX
 
 
 def _swipe(a: Point, b: Point, ms: int) -> list[OSEvent]:
@@ -139,8 +148,8 @@ class PhoneBackend:
                        with no point (`hold mouse`) presses where the last move left the finger. A mouse_up always
                        lifts where the finger is, even when it names a point: a stop's release names where the
                        finger went down, and a finger that jumped back there before lifting would fling.
-      key_down / key_up -> _wire.Key with ANDROID_KEYS and the meta state of the modifiers held.
-      unicode        -> _wire.Text in INJECT_TEXT_MAX chunks when it is all ASCII, else one _wire.Paste; `typed` is
+      key_down / key_up -> _wire.Key with ANDROID_KEYS and the meta state of the modifiers held; Ctrl+A is SELECT_ALL.
+      unicode        -> one _wire.Paste, whatever the text's language: it lands in the field at once; `typed` is
                        set when the message is written.
       sleep, mouse_move -> nothing.
     `gate` (set by InputPort.use) runs before every write, so a revoked lease stops the next message, not the next
@@ -184,28 +193,37 @@ class PhoneBackend:
                 if self._finger is not None:
                     self._write(Touch(UP, *self._finger, self._size(), pressure=0.0))
                     self._rest, self._finger = self._finger, None
+            elif k == "key_down" and e.key == "a" and self._keys and set(self._keys) <= CONTROLS:
+                for chord in SELECT_ALL:
+                    for key in chord:
+                        self._down(key)
+                    for key in reversed(chord):
+                        self._up(key)
             elif k == "key_down":
-                held = {**self._keys, e.key: ANDROID_KEYS[e.key]}
-                self._write(Key(KEY_DOWN, held[e.key], meta=_meta(held)))
-                self._keys = held
+                self._down(e.key)
             elif k == "key_up":
-                if e.key in self._keys:
-                    left = {key: c for key, c in self._keys.items() if key != e.key}
-                    self._write(Key(KEY_UP, self._keys[e.key], meta=_meta(left)))
-                    self._keys = left
+                self._up(e.key)
             elif k == "unicode":
                 self._type(e)
 
+    def _down(self, key: str) -> None:
+        held = {**self._keys, key: ANDROID_KEYS[key]}
+        self._write(Key(KEY_DOWN, held[key], meta=_meta(held)))
+        self._keys = held
+
+    def _up(self, key: str) -> None:
+        if key in self._keys:
+            left = {k: c for k, c in self._keys.items() if k != key}
+            self._write(Key(KEY_UP, self._keys[key], meta=_meta(left)))
+            self._keys = left
+
     def _type(self, e: OSEvent) -> None:
+        """One paste per text: keys typed one by one go through the phone's keyboard and reach the field over seconds,
+        after the act has ended, so a look in between sees half of it."""
         text = e.text or ""
-        if text.isascii():
-            for i in range(0, len(text), INJECT_TEXT_MAX):
-                self._write(Text(text[i:i + INJECT_TEXT_MAX]))
-                e.typed = min(len(text), i + INJECT_TEXT_MAX)
-        else:
-            self._sequence += 1
-            self._write(Paste(text, self._sequence))
-            e.typed = len(text)
+        self._sequence += 1
+        self._write(Paste(text, self._sequence))
+        e.typed = len(text)
 
     def _size(self) -> Size:
         size = self.link.size
@@ -255,8 +273,8 @@ class AdbHands:
     """The degraded Backend over `adb shell input`, planned by plan_adb. A touch is buffered from mouse_down to mouse_up
     and sent whole: one `input tap`, or one `input swipe` as long as planned (a drag, or a long press when it did not
     move). ASCII text by `input text`; other text is refused with an error the model reads ("this phone link types
-    plain letters only"). Keys by `input keyevent`, and with modifiers held by `input keycombination`. `to_device` maps
-    a frame pixel to a device pixel (the screencap was scaled to the frame).
+    plain letters only"). Keys by `input keyevent`, and with modifiers held by `input keycombination` (Ctrl+A as
+    SELECT_ALL). `to_device` maps a frame pixel to a device pixel (the screencap was scaled to the frame).
 
     Each adb command runs on one worker thread, in order, so the session's loop never waits on adb: `post` passes the
     port's gate (the lease it returns is kept with the command), queues the command and returns. The worker sends
@@ -303,9 +321,11 @@ class AdbHands:
                 if e.key in MODIFIERS:
                     self._mods.append(e.key)
                     return
-                codes = " ".join(str(ANDROID_KEYS[key]) for key in (*self._mods, e.key))
-                script = f"input {'keycombination' if self._mods else 'keyevent'} {codes}"
-                self._queue(lambda: self.adb.sh(script))
+                chords = SELECT_ALL if e.key == "a" and self._mods and set(self._mods) <= CONTROLS else ((e.key,),)
+                for chord in chords:
+                    codes = " ".join(str(ANDROID_KEYS[key]) for key in (*self._mods, *chord))
+                    script = f"input {'keycombination' if self._mods else 'keyevent'} {codes}"
+                    self._queue(lambda script=script: self.adb.sh(script))
             elif k == "key_up" and e.key in self._mods:
                 self._mods.remove(e.key)
             elif k == "unicode":

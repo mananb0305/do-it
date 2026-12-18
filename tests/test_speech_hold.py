@@ -213,3 +213,28 @@ def test_what_always_listening_acts_on_follows_the_setting_and_whether_a_task_ru
                                lambda pcm: None, None)
     backends.runners["claude"] = types.SimpleNamespace(busy=busy)
     assert backends.heed(text) == kept
+
+
+@pytest.mark.parametrize("ago, kept", [(None, None), (5, "I don't understand."), (25, "I don't understand."),
+                                       (120, None)])
+def test_words_shortly_after_do_it_answered_are_heard_however_they_read(ago, kept):
+    from do_it.linux.app import ui
+
+    backends = ui.RealBackends(Settings(live_listen=True), lambda kind, text: None, lambda pcm: None, None)
+    backends.runners["claude"] = types.SimpleNamespace(busy=False, last=None if ago is None else time.time() - ago)
+    assert backends.heed("I don't understand.") == kept
+
+
+def test_words_heard_only_as_following_an_answer_do_not_open_the_way_for_the_next_so_a_tv_never_loops():
+    """Background speech kept once after an answer gets its own answer: the words after that must read as a request,
+    until one does."""
+    from do_it.linux.app import ui
+
+    backends = ui.RealBackends(Settings(live_listen=True), lambda kind, text: None, lambda pcm: None, None)
+    runner = backends.runners["claude"] = types.SimpleNamespace(busy=False, last=time.time())
+    assert backends.heed("The podcast is back this week.") == "The podcast is back this week."
+    runner.last = time.time()  # Do It answered it
+    assert backends.heed("Stay tuned for more.") is None
+    assert backends.heed("Open Firefox.") == "Open Firefox."
+    runner.last = time.time()
+    assert backends.heed("I don't understand.") == "I don't understand."

@@ -31,7 +31,7 @@ from ..control import Lease
 from ..types import Frame
 from . import desk as deskmod
 from . import review as rv
-from .intent import send_ask
+from .intent import VETO, send_ask
 from .consequence import BREAKS, LINE_BREAK, Consequence, Control, Where, WindowUnreadable, describe, unside
 from .rules import (FIELD_LABEL, PASS, Act, Deny, Escalate, NeedsControl, NeedsWindow, Pass, Tier1, check, next_line, same_window,
                     typed_piece, window_key, yours)
@@ -48,8 +48,12 @@ SAID_KEPT = 3
 SAID_CHARS = 500
 OWN_KEPT = 20  # one more is kept, so that intent.py sees more than it allows and answers no
 OWN_CHARS = 500
+# Not a chat a send names: a crowd, another act, or what the user's own words could not ask a send to (VETO: a number,
+# an amount, the trash, a printer, "later"...).
+NOT_A_CHAT = re.compile(r"\b(?:all|everyone|everybody|every|contacts|and|then|delete|archive)\b|[&+]", re.I)
 PLAIN_SEND = {
-    Consequence.SEND: re.compile(r"^(?:send(?: (?:now|message|email|e-mail|mail|reply|text|it|dm))?|reply)$", re.I),
+    Consequence.SEND: re.compile(r"^(?:send(?: (?:now|message|email|e-mail|mail|reply|text|it|dm))?(?: (?:in|to) (?P<chat>.{1,40}))?"
+                                 r"|reply)$", re.I),
     Consequence.POST: re.compile(r"^(?:post(?: (?:now|reply|it))?|publish(?: now)?|tweet|reply)$", re.I),
 }
 LEARN_WAIT_S = 2.0
@@ -58,8 +62,10 @@ RECENT_CHARS = 64  # how much of what was typed the secret check remembers
 REJUDGED = 3  # how often a line is judged again because its window changed while it waited
 ARROWS = frozenset({"up", "down", "left", "right"})
 KEY_EVENTS = frozenset({"key_down", "unicode"})  # the events that go to whichever window has the keyboard
-TEST_MODE = ('test mode: nothing is sent, deleted, paid or posted until the user sets "Risky acts" to "Ask me first" '
-             'in Do It\'s Settings (without the app: consequences = "ask" in the config)')
+TEST_MODE = ('not done: Risky acts is "Never do it (test mode)", so nothing is sent, deleted, paid or posted. Tell the user '
+             'this once, in these words (say deleting, paying or posting for those), and do not try it again: "Sending is '
+             'off. In Settings, under Risky acts, choose Do it when I ask or Ask me first." (without the app: '
+             'consequences = "ask" in the config)')
 CHECKS_OFF = "checks off"  # why the log gives for an act the testing switch let through
 
 
@@ -763,7 +769,10 @@ class Gate:
             return False
         if cmd.verb == "click":
             label = " ".join((a.get("target") or "").replace("_", " ").split())
-            return a.get("button") == "left" and a.get("count", 1) == 1 and bool(PLAIN_SEND[consequence].fullmatch(label))
+            plain = PLAIN_SEND[consequence].fullmatch(label)
+            chat = plain and plain.groupdict().get("chat")
+            return (a.get("button") == "left" and a.get("count", 1) == 1 and plain is not None
+                    and not (chat and (NOT_A_CHAT.search(chat) or VETO.search(chat.lower()))))
         if cmd.verb != "press" or consequence is not Consequence.SEND or self.sg.typed_in != window_key(place):
             return False
         tabbed = self.tabbed()

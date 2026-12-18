@@ -3,13 +3,22 @@ do_it.phone.
 
 It is never how Do It sees or touches the phone (that is our own server, _link.py), so it can be absent, moved or
 covered without breaking a task. The laptop cannot act on it either: "scrcpy" is a protected app (config.py), so the
-laptop guard refuses clicks and keys aimed at it. There is one way to touch the phone.
+laptop guard refuses clicks and keys aimed at it. There is one way to touch the phone. The model closes it, or shows it
+again, only with the phone line `mirror off` / `mirror on` (Phone.op), which ends or starts this tracked child, and
+moves it only with `mirror left` / `mirror center` / `mirror right`.
 
 Do It launches it with pinned flags and owns the process by tracked handle:
     --shortcut-mod=rctrl   Do It's Alt and Super keys never reach scrcpy's shortcuts (MOD+q quits, MOD+p is POWER)
-    --always-on-top, --stay-awake, --no-audio, --max-size, --window-title=TITLE
-and places it floating and pinned at the right edge, the full work-area height, at the phone's aspect, clear of the
-island at bottom centre.
+    --always-on-top, --stay-awake, --no-audio, --max-size, --window-title=the phone's name (TITLE without one)
+    --window-borderless    SDL draws no title bar inside the window: all of it is the phone's picture
+and places it floating and pinned at the right edge (or the side the model last moved it to), near the top, HEIGHT of
+the work area tall, at the shape of the phone's frame (passed in, never read off the window, which is tiled to any shape
+at first), clear of the island at bottom centre. Above it, inside the work area, it leaves `name_band`: neither Hyprland
+nor a borderless scrcpy shows a title, so the app draws the phone's name there (linux/app/phone_name.py). Hyprland's
+border lies outside the client size that `resize exact` sets, so the window shows the picture with no bars. It has the
+phone's rounded corners and no border, so it looks like the phone: the phone's own corner (Adb.corner, read once per
+link) at the mirror's size, held to CORNER, which is also the corner of a phone that declares none. Android's declared
+curve reads rounder than the phone looks, so CORNER is tight.
 
 Hyprland is reached only through four injected callables, so tests pass a fake desk:
     spawn(argv) -> Child        start scrcpy (subprocess.Popen in the app)
@@ -39,7 +48,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 from ..act.mapping import Mapping
-from ._adb import Child, reap
+from ._adb import WIFI_BIT_RATE, Child, on_wifi, reap
 from ._wire import Size
 
 log = logging.getLogger(__name__)
@@ -47,9 +56,13 @@ log = logging.getLogger(__name__)
 TITLE = "Do It phone"
 SCRCPY_CLASS = "scrcpy"  # the Wayland app id, set through SDL_APP_ID (see above)
 MARGIN = 8.0  # points between the window and the monitor's right edge
+HEIGHT = 0.72  # of the work area: a portrait phone leaves most of the screen uncovered
+NAME_H, NAME_GAP = 28.0, 6.0  # the phone's name above the mirror, and the space between them
 MAX_WIDTH = 0.4  # of the work area: a landscape phone stays on the right, clear of the island at bottom centre
+CORNER = 0.03  # of the mirror's shorter side: its corner radius at most, and with no phone corner (10 points at 349)
 FIND_TIMEOUT_S = 5.0
 FIND_POLL_S = 0.1
+SIDES = ("left", "center", "right")  # where `mirror left|center|right` puts it
 
 Rect = tuple[float, float, float, float]  # x, y, w, h in global logical points
 
@@ -64,9 +77,14 @@ class Window:
 
 
 def scrcpy_args(serial: str, max_size: int, title: str = TITLE) -> list[str]:
-    """The mirror's argv after the binary. Pure."""
+    """The mirror's argv after the binary: 120 fps over USB (60 fps over Wi-Fi), H.264 with zero display buffer,
+    OpenGL renderer, and no mipmaps so Hyprland/Wayland stays smooth. Pure."""
+    wifi = on_wifi(serial)
     return [f"--serial={serial}", "--shortcut-mod=rctrl", "--always-on-top", "--stay-awake", "--no-audio",
-            f"--max-size={max_size}", f"--window-title={title}"]
+            "--window-borderless", f"--max-size={max_size}", f"--max-fps={60 if wifi else 120}",
+            "--video-codec=h264", "--video-buffer=0", "--render-driver=opengl", "--no-mipmaps",
+            f"--window-title={title}",
+            *([f"--video-bit-rate={WIFI_BIT_RATE}"] if wifi else [])]
 
 
 def content_rect(window: Rect, size: Size) -> Rect:
@@ -77,16 +95,25 @@ def content_rect(window: Rect, size: Size) -> Rect:
     return x + (w - cw) / 2, y + (h - ch) / 2, cw, ch
 
 
-def placement(work_area: Rect, size: Size, margin: float = MARGIN) -> Rect:
-    """Where the mirror goes: the right edge of the work area, as tall as it allows, at the phone's aspect, and no
-    wider than MAX_WIDTH of it (then it sits at the top, shorter). Pure."""
+def placement(work_area: Rect, size: Size, margin: float = MARGIN, side: str = "right") -> Rect:
+    """Where the mirror goes: the `side` of the work area (one of SIDES; the right edge unless the user moved it) near
+    its top, below its name_band, HEIGHT of it tall (less on a short one, so both fit), at the shape of the phone's
+    frame `size`, and no wider than MAX_WIDTH of it (then it is shorter). Pure."""
     x, y, w, h = work_area
-    height = h - 2 * margin
+    top = margin + NAME_H + NAME_GAP
+    height = min(h * HEIGHT, h - top - margin)
     width = height * size.width / size.height
     if width > w * MAX_WIDTH:
         width = w * MAX_WIDTH
         height = width * size.height / size.width
-    return x + w - margin - width, y + margin, width, height
+    left = {"left": x + margin, "center": x + (w - width) / 2, "right": x + w - margin - width}[side]
+    return left, y + top, width, height
+
+
+def name_band(window: Rect) -> Rect:
+    """Where the phone's name is drawn: a NAME_H band as wide as the mirror, NAME_GAP above it. Pure."""
+    x, y, w, _ = window
+    return x, y - NAME_GAP - NAME_H, w, NAME_H
 
 
 def work_area(monitors: list[dict]) -> Rect | None:
@@ -100,27 +127,39 @@ def work_area(monitors: list[dict]) -> Rect | None:
     return m["x"] + left, m["y"] + top, w / scale - left - right, h / scale - top - bottom
 
 
-def place(address: str, rect: Rect) -> list[str]:
-    """The Lua dispatches that float, size, move and pin one window. Pure."""
+def rounding(rect: Rect, corner: float | None) -> int:
+    """The mirror's corner radius in points: the phone's `corner` (a share of its screen's shorter side, None when it
+    declares none) of the mirror's shorter side, at most CORNER of it. Pure."""
+    return round(min(corner or CORNER, CORNER) * min(rect[2], rect[3]))
+
+
+def place(address: str, rect: Rect, radius: int) -> list[str]:
+    """The Lua dispatches that float, size, move and pin one window, round its corners to `radius` points and take
+    away its border. Pure."""
     x, y, w, h = (round(v) for v in rect)
     window = f'window = "address:{address}"'
     return [f'hl.dsp.window.float({{ action = "enable", {window} }})',
             f'hl.dsp.window.resize({{ x = {w}, y = {h}, "exact", {window} }})',
             f'hl.dsp.window.move({{ x = {x}, y = {y}, "exact", {window} }})',
-            f'hl.dsp.window.pin({{ action = "enable", {window} }})']
+            f'hl.dsp.window.pin({{ action = "enable", {window} }})',
+            f'hl.dsp.window.set_prop({{ prop = "rounding", value = {radius}, {window} }})',
+            f'hl.dsp.window.set_prop({{ prop = "border_size", value = 0, {window} }})']
 
 
 class Mirror:
     def __init__(self, serial: str, max_size: int, *, spawn: Callable[[list[str]], Child],
                  clients: Callable[[], list[dict]], dispatch: Callable[[str], object],
-                 monitors: Callable[[], list[dict]], binary: str = "scrcpy") -> None:
-        self.serial, self.max_size, self.binary = serial, max_size, binary
+                 monitors: Callable[[], list[dict]], binary: str = "scrcpy", title: str = TITLE,
+                 corner: float | None = None) -> None:
+        self.serial, self.max_size, self.binary, self.title, self.corner = serial, max_size, binary, title, corner
         self.spawn, self.clients, self.dispatch, self.monitors = spawn, clients, dispatch, monitors
         self._child: Child | None = None
         self._placed = ""  # the address Do It placed: never moved again, so the user's own move sticks
+        self.side = "right"  # where it is placed: the last `move`, kept for when it is shown again
 
-    def show(self) -> Window | str:
-        """The mirror on screen: start it when our child is gone, find its client by pid (FIND_TIMEOUT_S), place it.
+    def show(self, size: Size | None) -> Window | str:
+        """The mirror on screen: start it when our child is gone, find its client by pid (FIND_TIMEOUT_S), place it at
+        the shape of the phone's frame `size` (None before the phone's first picture: left where it opened).
         Idempotent: a placed window is not moved again. A string is why it cannot be shown (no Hyprland, scrcpy
         missing, it did not appear): a draw line returns it as its result. Blocking."""
         try:
@@ -131,7 +170,7 @@ class Mirror:
             if child is None or child.poll() is not None:
                 try:
                     child = self._child = self.spawn(["env", f"SDL_APP_ID={SCRCPY_CLASS}", self.binary,
-                                                      *scrcpy_args(self.serial, self.max_size)])
+                                                      *scrcpy_args(self.serial, self.max_size, self.title)])
                 except OSError as exc:
                     return f"could not start the phone mirror: {exc}"
             end = time.monotonic() + FIND_TIMEOUT_S
@@ -146,17 +185,22 @@ class Mirror:
         except (OSError, ValueError, RuntimeError) as exc:
             log.info("the phone mirror cannot be shown: %s", exc)
             return "the phone mirror needs Hyprland"
-        if area is None:
+        if area is None or size is None:
             return win
-        rect = placement(area, Size(int(win.rect[2]), int(win.rect[3])))
+        rect = placement(area, size, side=self.side)
         try:
-            for command in place(win.address, rect):
+            for command in place(win.address, rect, rounding(rect, self.corner)):
                 self.dispatch(command)
         except Exception as exc:  # a dispatch form Hyprland refuses: the mirror is still there to watch
             log.warning("could not place the phone mirror: %s", exc)
             return win
         self._placed = win.address
         return Window(win.address, win.pid, rect, win.visible)
+
+    def move(self, size: Size | None, side: str) -> Window | str:
+        """`show`, placed again at `side` (one of SIDES), where it is shown from then on. Blocking."""
+        self.side, self._placed = side, ""
+        return self.show(size)
 
     def window(self) -> Window | None:
         """Our child's client, or None. One `clients()` read."""

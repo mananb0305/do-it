@@ -85,3 +85,14 @@ def arrived(claude, words):
             continue
         if entry["kind"] == "in" and words in str(entry["msg"].get("message", {}).get("content", "")):
             return entry["t"]
+
+
+def test_lines_already_listed_as_cut_are_told_as_cut_not_as_run():
+    """The act's result may be written before the note is asked for; the model then read that every line ran."""
+    from do_it.server.dispatch import CUT, SessionBrain
+
+    brain = SessionBrain.__new__(SessionBrain)
+    brain.batch_lines = ["press ctrl+l", 'type "hi"', "press enter"]
+    for confirmed in (["press ctrl+l (ok)"], ["press ctrl+l (ok)", 'type "hi"' + CUT, "press enter" + CUT]):
+        brain.confirmed = confirmed
+        assert brain.cut_note() == 'Ran: press ctrl+l (ok). Cut: type "hi"; press enter.'

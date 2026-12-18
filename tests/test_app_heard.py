@@ -124,12 +124,11 @@ class Dying:
 
         class Utterance:
             asked = False
-            pending = 0
 
             def __init__(self):
-                self.finals, self.unfinalized = list(outer.finals), outer.lost
+                self.finals, self.missing = list(outer.finals), outer.lost
 
-            def send(self, pcm):
+            def send(self, pcm, speech=None):
                 pass
 
             def finalize(self):
@@ -189,7 +188,7 @@ def test_a_stream_that_closes_while_the_order_is_still_busy_with_a_word_cannot_g
     class Stream:
         def begin(self):
             class Utterance:
-                def send(self, pcm):
+                def send(self, pcm, speech=None):
                     pass
 
                 asked = False
@@ -230,8 +229,8 @@ def test_a_final_that_arrives_while_the_order_is_busy_is_in_the_text_when_the_ut
         release.wait(3)
         return False
 
-    utterance.ear, utterance.unfinalized = busy, False  # nothing left to finalize: only the endpoint final is on its way
-    utterance.send(silence(0.1))
+    utterance.ear = busy
+    utterance.send(tone(0.1))  # Deepgram's endpoint final covers it, so its Finalize gets no answer
     assert entered.wait(3)
     done = []
     threading.Thread(target=lambda: done.append(utterance.finish()), daemon=True).start()

@@ -233,19 +233,66 @@ def test_after_the_question_times_out_what_the_user_says_next_is_heard_and_the_s
     assert r.host.call("act", lines=["click 2 3 \"Archive\""]) == ["click 2 3 \"Archive\" (ok)"]
 
 
-def test_saying_yes_is_a_no_and_the_confirm_command_after_it_has_nothing_to_confirm(
-        rig_for, claude, desktop, overlay, monkeypatch):
+def test_saying_yes_answers_the_card_yes_and_the_act_runs(rig_for, claude, desktop, overlay, monkeypatch):
+    """The user's choice: a plain spoken yes is a yes, though a yes from a video or someone nearby could send."""
     claude.say(LONG_TASK)
     with_timeout(monkeypatch)
     r = rig_for(["Yes, send it."])
-    keys = Keys()
     begin_task(r)
-    r.host.session.monitor = keys
     work, bubble = ask(r, overlay)
-    r.utter()  # saying yes is not a yes: it is words, and words are a no
+    r.utter()
+    assert finish(r, work) == [f"{SEND} (ok)"] and len(clicks(desktop)) == 1
+
+
+def test_a_yes_with_more_after_it_is_words_not_a_yes_and_ends_the_card_as_no(
+        rig_for, claude, desktop, overlay, monkeypatch):
+    claude.say(LONG_TASK)
+    with_timeout(monkeypatch)
+    r = rig_for(["Yes, but change the text first."])
+    begin_task(r)
+    work, bubble = ask(r, overlay)
+    r.utter()
     assert work.result(5) == [f"{SEND} (denied: {SPOKE})"]
-    wait_for(lambda: any("send it" in q for q in r.reqs()), f"{r.reqs()}")
-    keys.last = time.monotonic()
-    r.backends.answer(True)
-    time.sleep(0.2)
-    assert r.phase is Phase.LISTENING and not clicks(desktop) and overlay.bubble is None
+    wait_for(lambda: any("change the text" in q for q in r.reqs()), f"{r.reqs()}")
+    assert not clicks(desktop) and overlay.bubble is None
+
+
+def held_card(accept=True):
+    class Hands:
+        last_post_mono = None
+
+        def release_held(self, put_back):
+            pass
+
+    a = Authority(Hands())
+    a.post(Asked(time.monotonic()))
+    held = a.post(Grant()).lease
+    a.post(Hold(held.epoch, ConfirmTicket(accept)))
+    return a
+
+
+@pytest.mark.parametrize("words", ["Yes.", "yeah", "Yep!", "Haan.", "ha", "Yes, send it.", "yes yes", "Yeah, go ahead."])
+def test_a_plain_spoken_yes_said_after_the_card_came_up_answers_it_yes(words):
+    a = held_card()
+    assert a.steer(time.monotonic(), words) is False, "a yes cuts nothing"
+    assert a.state.phase is Phase.ACTING and a.state.ticket is None
+
+
+@pytest.mark.parametrize("words", ["No.", "Yes, but change the text first.", "yes and then delete the other one", "Okay.",
+                                   "send it to Bob instead", "", "What does it say?"])
+def test_anything_but_a_plain_yes_answers_it_no_for_the_model_to_read(words):
+    a = held_card()
+    ticket = a.state.ticket
+    a.steer(time.monotonic(), words)
+    assert a.state.phase is Phase.LISTENING and a.state.ticket is None
+    assert a.post(Yes(ticket.id)).lease is None
+
+
+def test_a_yes_said_before_the_card_came_up_or_to_a_test_mode_card_is_not_its_answer():
+    said = time.monotonic()
+    a = held_card()
+    a.steer(said, "Yes.")
+    assert a.state.phase is Phase.LISTENING
+    a = held_card(accept=False)
+    a.steer(time.monotonic(), "Yes.")
+    assert a.state.phase is Phase.LISTENING

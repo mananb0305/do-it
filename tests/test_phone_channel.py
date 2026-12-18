@@ -97,7 +97,7 @@ def test_ack_sequence_reads_scrcpys_ack_and_nothing_else():
 def test_server_args_start_our_own_server_with_its_scid():
     assert server_args(0x2a, 1600) == [
         "5.1", "scid=0000002a", "log_level=info", "video=true", "audio=false", "control=true", "raw_stream=true",
-        "send_dummy_byte=true", "tunnel_forward=true", "max_size=1600", "max_fps=30", "video_bit_rate=8000000",
+        "send_dummy_byte=true", "tunnel_forward=true", "max_size=1600", "max_fps=15", "video_bit_rate=8000000",
         "video_codec=h264", "capture_orientation=@0", "clipboard_autosync=false", "stay_awake=true",
         "show_touches=false", "cleanup=true", "power_on=true"]
     assert server_args(0x7fffffff, 800)[1] == "scid=7fffffff"
@@ -428,25 +428,41 @@ def test_a_click_is_one_finger_down_and_up_where_the_model_pointed():
     assert phone.taps == ["Instagram"] and phone.current == "instagram"
 
 
-def test_text_goes_as_keys_when_plain_and_as_one_paste_otherwise():
+def test_each_text_goes_as_one_paste_whatever_its_language_and_length():
     link = linked()
     port, _, lease = port_on(PhoneBackend(link))
     assert run(port, lease, 'type "hello"').error is None
     assert run(port, lease, 'type "Goa 🌊 गोवा"').error is None
     assert run(port, lease, 'type "x"').error is None
-    assert link.sent == [Text("hello"), Paste("Goa 🌊 गोवा", sequence=1), Text("x")]
+    assert link.sent == [Paste("hello", sequence=1), Paste("Goa 🌊 गोवा", sequence=2), Paste("x", sequence=3)]
     backend = PhoneBackend(link)
     e = OSEvent("unicode", text="a" * 700)
     backend.post(e)
-    assert [m.text for m in link.sent[3:]] == ["a" * 300, "a" * 300, "a" * 100] and e.typed == 700
+    assert link.sent[3:] == [Paste("a" * 700, sequence=1)] and e.typed == 700
 
 
 def test_keys_carry_the_meta_state_of_the_modifiers_held():
     link = linked()
     port, _, lease = port_on(PhoneBackend(link))
-    assert run(port, lease, "press control+a").error is None
-    assert link.sent == [Key(KEY_DOWN, 113, meta=0x3000), Key(KEY_DOWN, 29, meta=0x3000), Key(KEY_UP, 29, meta=0x3000),
+    assert run(port, lease, "press control+c").error is None
+    assert link.sent == [Key(KEY_DOWN, 113, meta=0x3000), Key(KEY_DOWN, 31, meta=0x3000), Key(KEY_UP, 31, meta=0x3000),
                          Key(KEY_UP, 113, meta=0)]
+
+
+def test_select_all_goes_to_the_end_of_the_text_and_selects_back_to_its_start():
+    """Ctrl+A is a shortcut some phone apps ignore (live, a chat app's message box did); Ctrl+End then Ctrl+Shift+Home
+    move and select through the text field itself, the way it already takes Backspace."""
+    link = linked()
+    port, _, lease = port_on(PhoneBackend(link))
+    assert run(port, lease, "press ctrl+a").error is None
+    end, home, shift, ctrl = 123, 122, 59, 113
+    assert link.sent == [Key(KEY_DOWN, ctrl, meta=0x3000),
+                         Key(KEY_DOWN, end, meta=0x3000), Key(KEY_UP, end, meta=0x3000),
+                         Key(KEY_DOWN, shift, meta=0x3041), Key(KEY_DOWN, home, meta=0x3041),
+                         Key(KEY_UP, home, meta=0x3041), Key(KEY_UP, shift, meta=0x3000),
+                         Key(KEY_UP, ctrl, meta=0)]
+    assert run(port, lease, "press backspace").error is None
+    assert link.sent[-2:] == [Key(KEY_DOWN, 67), Key(KEY_UP, 67)]
 
 
 def test_a_swipe_reaches_the_phone_as_a_swipe():
@@ -492,10 +508,10 @@ def test_a_revoked_lease_stops_the_next_message_not_the_next_act():
             raise Revoked("stopped with the test")
 
     backend.gate = gate
-    e = OSEvent("unicode", text="b" * 700)
+    backend.post(OSEvent("mouse_down", 100.5, 1000.5))
     with pytest.raises(Revoked):
-        backend.post(e)
-    assert link.sent == [Text("b" * 300)] and e.typed == 300
+        backend.post(OSEvent("mouse_drag", 150.5, 1000.5))
+    assert link.sent == [Touch(DOWN, 100, 1000, SIZE)]
 
 
 def test_release_lifts_a_held_finger_and_held_keys_once():
@@ -561,8 +577,11 @@ def test_degraded_hands_press_keys_and_combinations():
     adb, hands = adb_hands(FakePhone())
     port, _, lease = port_on(hands)
     assert run(port, lease, "press return").error is None
+    assert run(port, lease, "press control+c").error is None and hands.wait() == ""
+    assert adb.calls[-2:] == ["shell input keyevent 66", "shell input keycombination 113 31"]
     assert run(port, lease, "press control+a").error is None and hands.wait() == ""
-    assert adb.calls[-2:] == ["shell input keyevent 66", "shell input keycombination 113 29"]
+    assert adb.calls[-2:] == ["shell input keycombination 113 123", "shell input keycombination 113 59 122"], \
+        "select all: to the end of the text, then select back to its start"
 
 
 def test_degraded_hands_cannot_hold_a_finger_down():
@@ -794,6 +813,21 @@ def test_stream_eyes_stop_with_the_link(eyes_on):
     link.close()
     with pytest.raises(TimeoutError):
         eyes.snap(timeout=0.3)
+
+
+def test_stream_eyes_falls_back_to_screencap_when_link_is_alive_and_screen_is_idle():
+    phone = FakePhone()
+    link = FakeLink(phone)
+    adb = DeclaredAdb(phone)
+    eyes = StreamEyes(link, 8, SessionClock(), lambda: "", adb=adb, max_size=800)
+    eyes.start()
+    try:
+        _wait(lambda: eyes.newest() is not None)
+        f = eyes.snap(timeout=0.1)
+        assert f.width == 369 and f.height == 800 and adb.calls.count("exec-out screencap -j") == 1
+    finally:
+        eyes.stop()
+        link.close()
 
 
 def test_stream_eyes_decode_a_real_stream(h264, tmp_path):

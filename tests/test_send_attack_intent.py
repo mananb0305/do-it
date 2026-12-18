@@ -50,7 +50,8 @@ TIMING = [  # a send for later is not a send now
 ]
 NOT_A_MESSAGE = [  # "send" with an object that is not a message
     "send it to the printer", "send the page to the printer", "send it to the trash", "send it to the bin",
-    "send it to spam", "send them to archive", "send it to my phone", "send it to /dev/null",
+    "send it to spam", "send them to archive", "send it to my phone", "send it to /dev/null", "send it to the phone",
+    "send the photo to my mobile", "send it to your phone",
 ]
 NOT_AN_ORDER = [  # reports, future tense of someone else, a noun
     "I will send it", "she will send it", "Bob can send it", "I could send it",

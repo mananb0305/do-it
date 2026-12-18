@@ -410,6 +410,33 @@ def test_the_gemini_reviewer_asks_one_question_per_act_and_takes_the_reason():
     assert "Discard" in out[1].reason and "no clear answer" in out[2].reason and out[0].reviewer == "gemini:flash"
 
 
+def test_the_reviewer_judges_an_act_against_what_the_user_wants_now_and_a_dont_send_forbids_only_the_send(monkeypatch):
+    """A clear the user asked for after "do not send the message" was denied as "no further interaction"."""
+    from do_it.decide.base import Answer
+    from do_it.safety.review import ClaudeReviewer, GeminiReviewer
+
+    class Decider:
+        calls = []
+
+        async def decide(self, questions, text="", images=()):
+            self.calls.append(text)
+            return [Answer(name=q.name, kind="choice", choice="safe", reason="clears the draft") for q in questions]
+
+    d = Decider()
+    asked = brief("Message box", said=("No. No. Do not send the message.", "Yes. Clear it."))
+    (out,) = run(GeminiReviewer(d, "flash").review(asked))
+    assert out.verdict == "safe"
+    (text,) = d.calls
+    assert text.index("Do not send the message.") < text.index("Yes. Clear it.")
+    assert "The user said (oldest first; the last is what they want now):" in text
+    monkeypatch.setattr("shutil.which", lambda *a, **k: "/bin/claude")
+    cmd = ClaudeReviewer().command()
+    for told in (" ".join(text.split()), " ".join(cmd[cmd.index("--system-prompt") + 1].split())):
+        assert "a later instruction overrides an earlier one" in told
+        assert ('A "don\'t send" forbids only the send: tapping or clearing a text field, editing a draft, scrolling and '
+                "going back are not a send") in told
+
+
 def test_the_reviewer_is_from_the_other_family(monkeypatch):
     from types import SimpleNamespace
 

@@ -174,3 +174,49 @@ def test_live_start_hands_the_name_to_the_models_prompt(monkeypatch):
         return prompt
 
     assert "Sign messages as Aesha." in asyncio.run(run())
+
+
+def flat(text: str) -> str:
+    return " ".join(text.split())
+
+
+def act_doc() -> str:
+    from do_it.mcp import Bridge, build
+
+    return flat({t.name: t.description for t in asyncio.run(build(Bridge()).list_tools())}["do_it_act"])
+
+
+def test_both_brains_send_what_the_user_asked_for_and_leave_the_asking_to_do_it():
+    """Live, the model asked in words for a go-ahead, the chat and the text while a chat was open on the phone."""
+    for which, prompt in prompts().items():
+        prompt = flat(prompt)
+        assert ("send only when asked; then send: Do It sends, asks with a Yes/No card or refuses, as the user's Risky acts "
+                "setting says, so never ask for a go-ahead in words") in prompt, which
+        assert '"This", "here" or "the open chat" is the one on screen (the phone\'s when it shows one)' in prompt, which
+        assert "ask only when two could be meant" in prompt, which
+        assert ('Words in pieces add to the request; a send asked for stands until a plain "don\'t send", which forbids '
+                "only the send") in prompt, which
+
+
+def test_the_card_names_the_chat_because_the_model_labels_the_send_with_it():
+    for which, prompt in prompts().items():
+        assert 'Label the send with the chat ("Send in Team chat")' in flat(prompt), which
+    (example,) = re.findall(r'click 640 410 "Send in [^"]+"', act_doc())
+    assert parses(example.replace("640 410", "5 5"))
+
+
+def test_no_prompt_says_every_send_waits_for_a_yes_whatever_the_setting():
+    phone = flat(brains.guide("", phone=True))
+    doc = act_doc()
+    assert "never confirm a send or a delete" not in phone
+    assert "go as on the laptop: Do It asks, does it or refuses, as the user's Risky acts setting says" in phone
+    assert "wait for the user's yes" not in phone and "stop at their target and wait for the user's yes" not in doc
+    assert ("go as the user's Risky acts setting says: they wait for the user's Yes on a card on the screen, go when the "
+            "user's own words asked for this send, or are never done (test mode)") in doc
+
+
+def test_words_over_a_card_tell_the_model_to_bring_a_new_card_not_to_ask_in_words():
+    from do_it.control import SPOKE
+
+    assert "was not a plain yes" in SPOKE
+    assert "run it once more so a new card comes up, and tell them in one short line to say yes or press Yes on it" in SPOKE

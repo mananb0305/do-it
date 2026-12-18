@@ -139,7 +139,7 @@ class SettingsWindow(Adw.PreferencesWindow):
 
         self.phone = Adw.SwitchRow(title="Phone", active=s.phone,
                                    subtitle=f"{APP_NAME} may see and use your Android phone, plugged in by USB with USB "
-                                            "debugging on, from its next start. Banking, payments and passwords stay off limits.")
+                                            "debugging on or over Wi-Fi with Wireless debugging, from its next start. Banking, payments and passwords stay off limits.")
         self.phone.connect("notify::active", lambda row, _: self._change(phone=row.get_active()))
         devices = Adw.PreferencesGroup(title="Phone")
         devices.add(self.phone)

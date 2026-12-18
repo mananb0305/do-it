@@ -32,7 +32,7 @@ def test_the_pill_and_the_dot_sit_just_above_the_dock_bottom_centre_and_the_card
     for r in (pill, dot, card):
         assert r.y + r.h == 1022 - GAP == 1010, "the dock's top, less a small gap: the dock and the island both read"
         assert r.x + r.w / 2 == 960
-    assert (pill.w, pill.h, dot.w, card.w, card.h) == (440, 40, 52, 520, 120)
+    assert (pill.w, pill.h, dot.w, card.w, card.h) == (528, 48, 62, 624, 144)
     assert card.y < pill.y, "taller shapes grow up, the bottom edge stays"
     assert capsule_for(Shape.NONE, DESK).alpha == 0 and capsule_for(Shape.PILL, DESK).radius == pill.h / 2
     bare = capsule_for(Shape.PILL, BARE).rect

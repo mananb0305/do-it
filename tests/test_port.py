@@ -115,7 +115,7 @@ def test_a_stop_mid_drag_puts_the_item_back_where_the_drag_started():
 
     async def go():
         work = asyncio.ensure_future(port.execute(allowed(lease), parse_line("drag 100 100 1100 600"), FRAME))
-        await asyncio.sleep(0.08)  # the 50 ms press pause, then a few of the steps
+        await asyncio.sleep(0.14)  # the 80 ms press pause, then a few of the 25 ms steps
         authority.interrupt(STOP)
         return await work
 

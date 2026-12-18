@@ -84,9 +84,13 @@ def target_box(m: Mapping, anchor: Rect) -> Box | None:
     return box if box[2] > box[0] and box[3] > box[1] else None
 
 
-def target_changed(before: np.ndarray, after: np.ndarray, box: Box, ignore: Sequence[Box] = ()) -> bool:
-    """moved()'s rule on the pixels of `box` (H x W x 3, int16) in two pictures; `ignore`: screenshot boxes."""
+def target_changed(before: np.ndarray, after: np.ndarray, box: Box, ignore: Sequence[Box] = (),
+                   mask: np.ndarray | None = None) -> bool:
+    """moved()'s rule on the pixels of `box` (H x W x 3, int16) in two pictures; `ignore`: screenshot boxes;
+    `mask`: boolean pixel mask of continuously animating preview pixels to exclude."""
     changed = np.abs(before - after).max(axis=2) > STRONG
+    if mask is not None:
+        changed &= ~mask
     for x0, y0, x1, y1 in ignore:
         changed[max(0, y0 - box[1]):max(0, y1 - box[1]), max(0, x0 - box[0]):max(0, x1 - box[0])] = False
     columns = np.flatnonzero(changed.any(axis=0))
@@ -153,7 +157,8 @@ class Asker:
             if not left.done():
                 no = f"no answer in {seconds:.0f} s" if accept else TEST_MODE
                 self.authority.post(No(ticket.id, no))
-            answer = reason(await left)
+            t = await left
+            answer = TEST_MODE if not accept and isinstance(t.why, No) else reason(t)  # words over it too: still test mode
             handed = isinstance(answer, Lease)
             return answer
         finally:

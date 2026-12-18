@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 from desk import gate
 from test_app_brains import Events, FakeClaude, StubHost, desktop, finished  # noqa: F401
-from test_launch import Desk as Compositor, entries, window  # noqa: F401
+from test_launch import RAISE, Desk as Compositor, entries, window  # noqa: F401
 from test_server import linux_only
 
 from do_it.act.events import OSEvent
@@ -168,7 +168,7 @@ def test_open_and_focus_refuse_what_they_resolve_to(entries):  # noqa: F811
     out = asyncio.run(a.focus("WhatsApp"))
     assert out.error.startswith(WHATSAPP_RULE)
     assert asyncio.run(a.focus("Wiki")).error is None
-    assert desk.spawned == [] and desk.dispatched == [["hyprctl", "dispatch", "focuswindow", "address:0x6"]]
+    assert desk.spawned == [] and desk.dispatched == [RAISE("0x6")]
 
 
 def test_the_apps_of_this_desk_include_its_open_windows(entries):  # noqa: F811

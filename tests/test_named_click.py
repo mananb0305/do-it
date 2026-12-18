@@ -69,6 +69,7 @@ def test_an_unknown_or_ambiguous_name_runs_nothing_of_the_batch():
             assert press.calls == [] and r.hand.posted == []
             out = await s.call("act", lines=['click @"Twin"#2'])
             assert out[0] == 'click @"Twin"#2 (ok)' and press.calls[0][:2] == (315.8, 315.8)
+            assert s.acted_near == (210, 210)
     run(go)
 
 

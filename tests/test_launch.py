@@ -2,6 +2,7 @@
 and started or raised in one step. Only a matched entry's own Exec is ever run, and only a window address taken from the
 desk is ever dispatched. Everything here is faked: no app starts and no window moves."""
 import asyncio
+import re
 import time
 
 import pytest
@@ -26,6 +27,11 @@ ENTRIES = {
     "internal": "[Desktop Entry]\nType=Application\nName=Internal Thing\nExec=internal\nNoDisplay=true\n",
     "missing": "[Desktop Entry]\nType=Application\nName=Gone App\nExec=gone\nTryExec=/nonexistent/gone\n",
 }
+
+
+def RAISE(address):
+    """What Hyprland 0.57 takes to raise a window: a Lua dispatch (it refuses the old `focuswindow address:...`)."""
+    return ["hyprctl", "dispatch", f'hl.dsp.focus({{ window = "address:{address}" }})']
 
 
 def window(cls, title="", ws="1", address="0x1", focus=1, mapped=True, stable="1"):
@@ -53,8 +59,8 @@ class Desk:
 
     def dispatch(self, argv):
         self.dispatched.append(argv)
-        if argv[2] == "focuswindow":
-            self.active_address = argv[3].removeprefix("address:")
+        if m := re.fullmatch(r'hl\.dsp\.focus\(\{ window = "address:(0x[0-9a-f]+)" \}\)', argv[2]):
+            self.active_address = m[1]
         return 0, "ok"
 
     def list_clients(self):
@@ -182,15 +188,22 @@ def test_a_failed_gtk_launch_falls_back_to_the_entrys_own_exec_with_its_field_co
     desk = Desk(spawn_fails=True)
     out = opened(apps(entries, desk), "firefox")
     assert out.error is None
-    assert desk.spawned[1] == ["hyprctl", "dispatch", "exec",
-                               "/usr/bin/flatpak run --branch=stable --arch=x86_64 --command=firefox --file-forwarding "
-                               "org.mozilla.firefox"]
+    assert desk.spawned[1] == ["hyprctl", "dispatch", 'hl.dsp.exec_cmd("/usr/bin/flatpak run --branch=stable '
+                               '--arch=x86_64 --command=firefox --file-forwarding org.mozilla.firefox")']
 
 
 def test_a_plain_exec_loses_its_percent_codes_and_keeps_its_arguments(entries):
     desk = Desk(spawn_fails=True)
     opened(apps(entries, desk), "kate")
-    assert desk.spawned[1] == ["hyprctl", "dispatch", "exec", "kate -b"]
+    assert desk.spawned[1] == ["hyprctl", "dispatch", 'hl.dsp.exec_cmd("kate -b")']
+
+
+def test_quotes_and_backslashes_in_an_exec_line_reach_hyprland_as_one_lua_string(entries):
+    (entries[1] / "quoted.desktop").write_text("[Desktop Entry]\nType=Application\nName=Quoted\n"
+                                               r"""Exec=quoted --say 'a "b" c\d' %U""" "\n")
+    desk = Desk(spawn_fails=True)
+    opened(apps(entries, desk), "quoted")
+    assert desk.spawned[1] == ["hyprctl", "dispatch", r"""hl.dsp.exec_cmd("quoted --say 'a \"b\" c\\d'")"""]
 
 
 def test_when_both_launchers_fail_the_answer_is_an_error(entries):
@@ -257,29 +270,29 @@ OWN = window("do-it-overlay", "Do It", ws="1", address="0xddd", focus=0)
 def test_focus_raises_the_window_by_its_address_from_the_desk(entries):
     desk = Desk([FIREFOX_OLD, WRITE])
     out = focused(apps(entries, desk), "KWrite")
-    assert out.error is None and desk.dispatched == [["hyprctl", "dispatch", "focuswindow", "address:0xccc"]]
+    assert out.error is None and desk.dispatched == [RAISE("0xccc")]
     assert "KWrite" in out.note and "5" in out.note
 
 
 def test_several_matching_windows_get_the_most_recently_focused(entries):
     desk = Desk([FIREFOX_OLD, FIREFOX_NEW, WRITE])
     out = focused(apps(entries, desk), "firefox")
-    assert desk.dispatched == [["hyprctl", "dispatch", "focuswindow", "address:0xbbb"]] and "2 windows" in out.note
+    assert desk.dispatched == [RAISE("0xbbb")] and "2 windows" in out.note
 
 
 def test_a_window_is_found_by_its_title_and_by_part_of_it(entries):
     desk = Desk([FIREFOX_OLD, FIREFOX_NEW])
     focused(apps(entries, desk), "Docs - Mozilla Firefox")
-    assert desk.dispatched == [["hyprctl", "dispatch", "focuswindow", "address:0xaaa"]]
+    assert desk.dispatched == [RAISE("0xaaa")]
     desk2 = Desk([FIREFOX_OLD, FIREFOX_NEW])
     focused(apps(entries, desk2), "docs")
-    assert desk2.dispatched == [["hyprctl", "dispatch", "focuswindow", "address:0xaaa"]]
+    assert desk2.dispatched == [RAISE("0xaaa")]
 
 
 def test_chrome_means_the_chromium_window_when_no_chrome_window_exists(entries):
     desk = Desk([window("chromium", "New Tab", address="0xeee"), FIREFOX_NEW])
     focused(apps(entries, desk), "chrome")
-    assert desk.dispatched == [["hyprctl", "dispatch", "focuswindow", "address:0xeee"]]
+    assert desk.dispatched == [RAISE("0xeee")]
 
 
 def test_focus_with_no_matching_window_says_so_and_dispatches_nothing(entries):

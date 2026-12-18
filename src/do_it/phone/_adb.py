@@ -19,6 +19,7 @@ Contracts:
 from __future__ import annotations
 
 import enum
+import logging
 import re
 import shlex
 import subprocess
@@ -26,10 +27,12 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, Iterator, Protocol, Sequence
+from typing import IO, Callable, Iterator, Protocol, Sequence
 
 from ._wire import Size
 from .apps import Foreground, PhoneApp
+
+log = logging.getLogger(__name__)
 
 STATE_TIMEOUT_S = 5.0
 PUSH_TIMEOUT_S = 600.0  # a 2 GB video over USB 2
@@ -45,8 +48,31 @@ FOREGROUND_SCRIPT = (f"dumpsys activity activities | grep -E 'topResumedActivity
 # The rotation: "SurfaceOrientation: N" (Android 13 and older), or the first input viewport's "orientation=" (an int,
 # or ROTATION_90 from Android 14). Unverified on One UI 8.
 SIZE_SCRIPT = f"wm size; echo {MARK}; dumpsys input | grep -m1 -E 'SurfaceOrientation|orientation='"
+# The phone's name as the user set it (Settings > About phone), then its Bluetooth name, then its model. `settings get`
+# prints "null" for a name never set.
+NAME_SCRIPT = (f"settings get global device_name; echo {MARK}; settings get secure bluetooth_name; echo {MARK}; "
+               "getprop ro.product.model")
+# The screen's rounded corners as the window manager's insets hold them, in its current rotation (InsetsState.dump, in
+# `dumpsys window displays`): "mRoundedCorners=RoundedCorners{[RoundedCorner{position=TopLeft, radius=108,
+# center=Point(108, 108)}, ...]}" (RoundedCorner#toString, Point#toString). Each centre lies the radius in from the
+# edges its corner meets, so the corners also give the screen's size. A phone that declares none prints radius=0 at
+# Point(0, 0). Unverified on One UI 8.
+CORNER_SCRIPT = "dumpsys window displays | grep -m1 mRoundedCorners="
 LIST_APPS_TIMEOUT_S = 30.0
+CONNECT_TIMEOUT_S = 5.0  # `adb connect` to an address nobody answers at waits on TCP; the phone call waits no longer
+TLS = "_adb-tls-connect._tcp"  # the mDNS service a phone's Wireless debugging advertises, its connect port in it
+# Over Wi-Fi both video streams (our server's and the mirror's) are lighter than over USB, where they stay at scrcpy's
+# defaults (8 Mbps, our server at cfg.phone_max_size). scrcpy's own docs (doc/connection.md, TCP/IP) suggest lowering
+# both on a wireless link and give 2 Mbps at 800 px as the example for a poor one; Do It keeps more, because the model
+# reads small text in the picture: half the USB rate each, so the two streams together carry what one does over USB,
+# and a long edge of 1280 (591x1280 on a 20:9 phone).
+WIFI_BIT_RATE = 4_000_000
+WIFI_MAX_SIZE = 1280
+REJOIN_FIRST_S, REJOIN_MAX_S = 2.0, 30.0  # between `adb connect` tries to a phone that dropped off: doubling, capped
 SCREENCAP_TIMEOUT_S = 10.0
+UI_DUMP_TIMEOUT_S = 1.0
+UI_LOOK_TIMEOUT_S = 0.45
+UI_DUMP_SCRIPT = "uiautomator dump /data/local/tmp/do-it-ui.xml >/dev/null 2>&1 && cat /data/local/tmp/do-it-ui.xml"
 PHONE_KEYS = {"home": "KEYCODE_HOME", "back": "KEYCODE_BACK", "recents": "KEYCODE_APP_SWITCH"}
 LAUNCHER = "android.intent.category.LAUNCHER"
 
@@ -70,11 +96,18 @@ class Cancelled(AdbError):
 
 NO_ADB = Unavailable("adb is not installed", "install android-tools")
 NO_PHONE = Unavailable("no phone is connected",
-                       "plug the phone in by USB and turn on USB debugging in Developer options; if it is greyed out, "
-                       "turn off Auto Blocker (Settings > Security and privacy)")
+                       "plug the phone in by USB and turn on USB debugging in Developer options (if it is greyed out, "
+                       "turn off Auto Blocker in Settings > Security and privacy), or pair it once over Wi-Fi and turn "
+                       "on Wireless debugging, with the phone and the laptop on the same Wi-Fi")
+NO_WIFI = Unavailable("the phone dropped off Wi-Fi",
+                      "turn on Wireless debugging on the phone (Developer options), with the phone and the laptop on the "
+                      "same Wi-Fi, or plug it in by USB")
 UNAUTHORIZED = Unavailable("the phone has not allowed this laptop",
                            'unlock the phone and tap Allow on "Allow USB debugging?" (tick Always allow)')
 OFFLINE = Unavailable("the phone is connected but not answering", "unplug the phone and plug it in again")
+OFFLINE_WIFI = Unavailable("the phone is on Wi-Fi but not answering",
+                           "turn Wireless debugging off and on again on the phone, with the phone and the laptop on the "
+                           "same Wi-Fi")
 SEVERAL = Unavailable("more than one phone is connected", "unplug the ones Do It should not use")
 NO_SCRCPY = Unavailable("scrcpy is not installed", "install scrcpy")
 
@@ -91,6 +124,74 @@ class Device:
     serial: str
     state: DeviceState
     model: str = ""  # SM-S948B (adb prints SM_S948B; underscores become dashes)
+
+    @property
+    def wifi(self) -> bool:
+        return on_wifi(self.serial)
+
+
+def on_wifi(serial: str) -> bool:
+    """A network serial: IP:PORT (`adb connect`), or the mDNS service name adb's auto-connect gives a paired phone
+    ("adb-<serial>-<random>._adb-tls-connect._tcp"). A USB serial, or an emulator's "emulator-5554", has neither."""
+    return ":" in serial or TLS in serial
+
+
+def mdns_serialno(name: str) -> str:
+    """The phone's own serial (ro.serialno) in its Wireless debugging service name "adb-R5CX...-AbCdEf", with or
+    without the service type after it; "" for any other name."""
+    found = re.fullmatch(r"adb-(.+)-[^-.]+", name.split(".", 1)[0])
+    return found[1] if found else ""
+
+
+def choose(devices: list[Device], serialno: Callable[[str], str], wifi_last: bool) -> Device:
+    """The one phone to link among `adb devices -l`. Several ready serials that are one phone (its USB serial, an
+    IP:PORT, an mDNS name: `serialno` tells) are that phone, over USB when it is plugged in (faster). With none ready,
+    the reason and the fix for the states there are; `wifi_last`: the last link was over Wi-Fi, so NO_WIFI's fix."""
+    ready = [d for d in devices if d.state is DeviceState.READY]
+    if len(ready) > 1 and len({serialno(d.serial) for d in ready}) > 1:
+        raise SEVERAL
+    if ready:
+        return min(ready, key=lambda d: d.wifi)
+    states = {d.state for d in devices}
+    if DeviceState.UNAUTHORIZED in states:
+        raise UNAUTHORIZED
+    if DeviceState.OFFLINE in states:
+        raise OFFLINE_WIFI if all(d.wifi for d in devices if d.state is DeviceState.OFFLINE) else OFFLINE
+    raise NO_WIFI if wifi_last else NO_PHONE
+
+
+@dataclass
+class Rejoin:
+    """The phone Do It linked last, so when it drops off Wi-Fi it is asked back with `adb connect`: at the address its
+    Wireless debugging advertises now (`adb mdns services`: the TLS service named after its serial; the port changes
+    each time Wireless debugging is turned on), else at the IP:PORT it last had. Only that phone, and only as a
+    transport the phone already trusts: Wireless debugging refuses a laptop it never paired with (its key fails the TLS
+    handshake), so this never pairs and never answers a prompt.
+    adb 37 auto-connects a paired phone it sees on mDNS (ADB_MDNS_AUTO_CONNECT, default adb-tls-connect); this covers
+    a phone adb gave up on while it was away. At most one try per `wait`, doubling to REJOIN_MAX_S; a link resets it."""
+    serialno: str = ""
+    address: str = ""  # its last IP:PORT; "" when it was on USB or named by mDNS
+    wifi: bool = False  # the last link was over Wi-Fi
+    wait: float = 0.0  # 0: the next try is now
+    at: float = 0.0  # time.monotonic() before which no try is made
+
+    def linked(self, device: Device, serialno: str) -> None:
+        self.serialno, self.wifi, self.wait, self.at = serialno, device.wifi, 0.0, 0.0
+        self.address = device.serial if device.wifi and TLS not in device.serial else ""
+
+    def attempt(self, adb: Adb, now: float) -> bool:
+        """`adb connect` the last phone where it may be now. True when adb says it is connected. Blocking."""
+        if not self.serialno or now < self.at:
+            return False
+        self.wait = min(self.wait * 2, REJOIN_MAX_S) if self.wait else REJOIN_FIRST_S
+        self.at = now + self.wait
+        try:
+            services = adb.services()
+        except AdbError as exc:
+            log.info("adb lists no mDNS services: %s", exc)
+            services = []
+        here = [address for name, kind, address in services if kind == TLS and mdns_serialno(name) == self.serialno]
+        return any(adb.connect(a) for a in dict.fromkeys([*here, self.address]) if a)
 
 
 @dataclass(frozen=True)
@@ -211,6 +312,35 @@ class Adb:
         """`adb devices -l` (no serial), parsed. Starting the adb server is its only side effect."""
         return parse_devices(_ok(self._run([self.exe, "devices", "-l"], STATE_TIMEOUT_S)).text)
 
+    @property
+    def wifi(self) -> bool:
+        """The attached phone is reached over the network, so the video streams are the lighter ones."""
+        return on_wifi(self.serial)
+
+    def serialno(self, serial: str) -> str:
+        """The phone's own serial behind an adb serial, which tells one phone on two transports: a USB serial is it, an
+        mDNS name carries it, an IP:PORT is asked (`getprop ro.serialno`). The adb serial itself when that fails."""
+        if not on_wifi(serial):
+            return serial
+        if found := mdns_serialno(serial):
+            return found
+        ran = self._run([self.exe, "-s", serial, "shell", "getprop ro.serialno"], STATE_TIMEOUT_S)
+        return ran.text.strip() if ran.code == 0 and ran.text.strip() else serial
+
+    def services(self) -> list[tuple[str, str, str]]:
+        """`adb mdns services` (no serial), parsed: (name, service type, IP:PORT) per service adb sees on the LAN."""
+        return parse_mdns_services(_ok(self._run([self.exe, "mdns", "services"], STATE_TIMEOUT_S)).text)
+
+    def connect(self, address: str) -> bool:
+        """`adb connect ADDRESS` (no serial): adb's own reply says whether it is connected now. Never pairs: a phone
+        that has not paired with this laptop refuses, and that is False."""
+        try:
+            ran = self._run([self.exe, "connect", address], CONNECT_TIMEOUT_S)
+        except AdbError as exc:
+            log.info("adb connect %s: %s", address, exc)
+            return False
+        return re.search(r"^(already )?connected to ", ran.text, re.M) is not None
+
     def attach(self, serial: str) -> None:
         """Pick the phone every later call talks to. Idempotent for the same serial."""
         self.serial = serial
@@ -228,6 +358,16 @@ class Adb:
             return parse_size(ran.text)
         except ValueError:
             raise AdbError(_last(ran) or "wm size printed no size") from None
+
+    def name(self) -> str:
+        """NAME_SCRIPT, parsed: "Ravi's S26 Ultra", or "" when the phone names itself nothing."""
+        # The exit code is not checked: one `settings` that fails leaves the others' lines.
+        return parse_name(self._run(self.argv("shell", NAME_SCRIPT), STATE_TIMEOUT_S).text)
+
+    def corner(self) -> float | None:
+        """CORNER_SCRIPT, parsed: the screen's corner radius as a share of its shorter side, or None when it declares
+        none."""
+        return parse_corner(self._run(self.argv("shell", CORNER_SCRIPT), STATE_TIMEOUT_S).text)
 
     def list_apps(self) -> tuple[PhoneApp, ...]:
         """`scrcpy --serial=S --list-apps` (takes seconds; read once per link), parsed. The one source of labels."""
@@ -300,6 +440,13 @@ class Adb:
         """`getevent -pl`, parsed: the touchscreen's /dev/input/eventN, or None when the shell user cannot read it."""
         return parse_touch_node(self._run(self.argv("shell", "getevent -pl"), STATE_TIMEOUT_S).text)
 
+    def ui_dump(self, timeout: float = UI_DUMP_TIMEOUT_S) -> str | None:
+        """`uiautomator dump` XML of the screen in front; "" on non-zero exit, None on timeout/failure."""
+        try:
+            return self.sh(UI_DUMP_SCRIPT, timeout=timeout)
+        except AdbError:
+            return None
+
 
 def _name(argv: Sequence[str]) -> str:
     return " ".join(a for a in argv[:5] if a != "-s")
@@ -333,6 +480,14 @@ def launcher_script(package: str) -> str:
 
 
 # ---- parsers (pure, fixture-tested against fakes.py's frozen outputs) ------------------------------------------------
+def parse_mdns_services(text: str) -> list[tuple[str, str, str]]:
+    """`adb mdns services` -> (name, service type without a trailing dot, IP:PORT) per line of three words; its banner
+    is skipped."""
+    rows = [line.split() for line in text.splitlines()]
+    return [(name, kind.rstrip("."), address) for name, kind, address in (r for r in rows if len(r) == 3)
+            if ":" in address]
+
+
 def parse_devices(text: str) -> list[Device]:
     """`adb devices -l` -> one Device per phone line; the banner and blank lines are skipped. A state other than
     device/unauthorized/offline is skipped too."""
@@ -379,6 +534,25 @@ def parse_size(text: str) -> Size:
     if quarter in (90, 270):
         quarter //= 90
     return Size(size.height, size.width) if quarter in (1, 3) else size
+
+
+def parse_name(text: str) -> str:
+    """NAME_SCRIPT's output -> its first part that is set ("null" is not), or ""."""
+    return next((n for part in text.split(f"\n{MARK}\n") if (n := part.strip()) and n != "null"), "")
+
+
+_CORNER = re.compile(r"RoundedCorner\{position=\w+, radius=(\d+), center=Point\((\d+), (\d+)\)\}")
+
+
+def parse_corner(text: str) -> float | None:
+    """CORNER_SCRIPT's output -> the largest corner radius as a share of the screen's shorter side (the same share in
+    either rotation), or None when no corner is rounded."""
+    corners = [(int(r), int(x), int(y)) for r, x, y in _CORNER.findall(text) if int(r) > 0]
+    if not corners:
+        return None
+    radius = max(r for r, _, _ in corners)
+    short = min(max(x + r for r, x, _ in corners), max(y + r for r, _, y in corners))
+    return radius / short if short > 2 * radius else None
 
 
 _APP = re.compile(r"^ [*-] (.*?\S) {2,}([A-Za-z][\w.]*)$")

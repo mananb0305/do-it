@@ -83,7 +83,7 @@ SCRIPT = APP + PREFIX + textwrap.dedent("""
         pump(0.1)
         out["card"] = snap()
         out["card bottom"] = v.drawn.rect.y + v.drawn.rect.h
-        wait(lambda: glass()["rect"][2] == 520, 3)  # Broadway's frame clock lays out about once a second
+        wait(lambda: glass()["rect"][2] == 624, 3)  # Broadway's frame clock lays out about once a second
         out["card glass"] = glass()
         pump(0.6)
         out["card buttons later"] = [b.get_sensitive() for b in v.new.answers]
@@ -123,7 +123,7 @@ def test_broadway_the_island_draws_a_light_glass_capsule_at_the_bottom_whose_inp
     x, y, w, h = a["drawn"]
     sx, sy, sw, sh, band, bottom, dock = r["screen"]
     assert dock is None and bottom == 0, "Broadway: no Hyprland, no dock"
-    assert (w, h) == (440, 40) and y + h == sy + sh - EDGE_GAP, "the pill above the bottom edge, bottom centre"
+    assert (w, h) == (528, 48) and y + h == sy + sh - EDGE_GAP, "the pill above the bottom edge, bottom centre"
     assert x + w / 2 == sx + sw / 2
     assert r["refused"] == [True, False], "a press on the pill is refused, one above it is not"
     assert any(mx <= x and my <= y and mx + mw >= x + w and my + mh >= y + h for mx, my, mw, mh in r["masked"]), \
@@ -170,14 +170,14 @@ def test_broadway_the_words_being_said_change_in_place_with_no_fade_and_the_late
     assert face == "listening" and same, "a new word swaps no face: a fade per word flickers"
     assert text.endswith("tomorrow morning") and text.startswith("…")
     assert ellipsize == "start", "what does not fit is cut from the oldest words"
-    assert '<span foreground="#2f6bff">weather</span>' in markup, "what to search for, in the accent"
+    assert '<span foreground="#0a2472">weather</span>' in markup, "what to search for, in the accent"
 
 
 @needs_gtk
 def test_broadway_long_text_never_widens_the_capsule_the_card_grows_up_and_a_stop_is_red_glass_and_held(broadway):
     r = once(broadway, SCRIPT)
-    assert r["long"]["drawn"][2:] == [440, 40] and r["long width"] <= 440
-    assert r["card"]["face"] == "asking" and r["card"]["drawn"][2:] == [520, 120]
+    assert r["long"]["drawn"][2:] == [528, 48] and r["long width"] <= 528
+    assert r["card"]["face"] == "asking" and r["card"]["drawn"][2:] == [624, 144]
     assert r["card bottom"] == r["pill bottom"] and r["card"]["drawn"][1] < r["acting"]["drawn"][1], "grown upward"
     assert r["done"]["face"] == "done"
     assert r["stopped"]["face"] == "stopped", "the runner's late Thinking and Idle do not take the stop away"
@@ -194,9 +194,9 @@ HOSTILE = SCRIPT.replace("ui.layer_shell = LayerShell", "ui.layer_shell = LayerS
 @needs_gtk
 def test_broadway_the_island_keeps_its_size_and_colours_under_a_hostile_gtk_css(broadway):
     r = once(broadway, HOSTILE)
-    assert r["acting"]["drawn"][2:] == [440, 40]
+    assert r["acting"]["drawn"][2:] == [528, 48]
     assert min(r["pill rgba"][:3]) >= 225 and r["outside rgba"][3] == 0
-    assert r["long width"] <= 440
+    assert r["long width"] <= 528
 
 
 REPLY = ("The three biggest videos are holiday-2025.mp4 at 4.2 GB, trip.mkv at 3.1 GB and wedding-raw.mov at 2.8 GB. "
@@ -283,7 +283,7 @@ def test_broadway_a_long_done_grows_the_island_and_shows_every_word_up_to_the_li
     from do_it.linux.app.island import WRAP_W
 
     r = once(broadway, LONG)
-    assert r["short"]["drawn"][2:] == [440, 40] and not r["short"]["ellipsized"], "a short Done stays the pill"
+    assert r["short"]["drawn"][2:] == [528, 48] and not r["short"]["ellipsized"], "a short Done stays the pill"
     for name in ("long", "hindi", "error"):
         f = r[name]
         assert f["face"] == ("error" if name == "error" else "done")
@@ -320,3 +320,280 @@ def test_broadway_the_pointer_holds_an_expanded_done_and_a_click_dismisses_it(br
     assert r["held"] == [True, True] and r["left"] == [False, True, True]
     assert r["clicked"] == "hidden"
     assert r["short has no click"] == 0, "only an expanded Done or error is clicked away"
+
+
+CONTRAST = APP + PREFIX + textwrap.dedent("""
+    from collections import Counter
+    from functools import lru_cache
+    from do_it import news
+    from do_it.island import Hover
+    from do_it.island.glass import DARK_BELOW, LIGHT_FROM, Wear
+
+    @lru_cache(maxsize=None)
+    def luminance(p):
+        def lin(c):
+            c /= 255
+            return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+        return 0.2126 * lin(p[0]) + 0.7152 * lin(p[1]) + 0.0722 * lin(p[2])
+
+    def ratio(a, b):
+        hi, lo = sorted((luminance(a), luminance(b)), reverse=True)
+        return (hi + 0.05) / (lo + 0.05)
+
+    def node():
+        # The canvas drawn now, not the last frame Broadway showed (it shows about one a second).
+        snap = Gtk.Snapshot()
+        app.island._view.canvas.do_snapshot(snap)
+        return snap.to_node()
+
+    class Frame:  # what the capture's feed holds: RGBX rows of the whole screen, here one grey
+        def __init__(self, seq, grey, area):
+            self.seq, self.width, self.height = seq, int(area.w), int(area.h)
+            self.pixels = bytes((grey, grey, grey, 255)) * (self.width * self.height)
+
+    # Each backdrop next to a threshold and at the ends, read from each glass: the glass the island picks for it.
+    BACKDROPS = (0, DARK_BELOW - 1, DARK_BELOW, LIGHT_FROM - 1, LIGHT_FROM, 255)
+    seq = [0]
+
+    def picks():
+        v = app.island._view
+        chosen = {}
+        for start in (False, True):
+            for grey in BACKDROPS:
+                v.wear(Wear(start), None)
+                seq[0] += 1
+                frame = Frame(seq[0], grey, v.screen.area)
+                v.backdrop = lambda: (frame, v.screen.area)
+                v.read()
+                chosen[f"{grey} from {'dark' if start else 'light'}"] = v.shade.wear.dark
+        v.backdrop = lambda: None
+        return chosen
+
+    def frames(n=2):
+        v = app.island._view
+        seen = []  # n frames, so every word is drawn as it is now
+        v.canvas.add_tick_callback(lambda w, clock: seen.append(clock) or len(seen) < n)
+        wait(lambda: len(seen) >= n)
+
+    CHOSEN = {}
+
+    def measure(state):
+        # Each word's farthest pixel against the glass around it, in each glass over every backdrop it is picked for,
+        # with the compositor's blur (the clearer tint) and without. A uniform backdrop is what the blur leaves. The
+        # dense glass of a split screen has some of its words over each end.
+        v = app.island._view
+        wait(lambda: v.new is not None and v.new.get_width() > 0 and all(b.get_sensitive() for b in v.new.answers))
+        for dark in (False, True):
+            v.wear(Wear(dark), None)
+            frames()
+            labels = [l for l in walk(v.new) if isinstance(l, Gtk.Label) and l.get_mapped() and l.get_text().strip()]
+            greys = sorted({int(k.split()[0]) for k, picked in CHOSEN.items() if picked == dark})
+            for tint in ("blur", "solo", "dense"):
+                v.blur = tint != "solo"
+                v.wear(Wear(dark, tint == "dense"), None)
+                drawn = node()
+                for grey in (0, 255) if tint == "dense" else greys:
+                    w, h = v.window.get_width(), v.window.get_height()
+                    surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+                    cr = cairo.Context(surface)
+                    cr.set_source_rgb(grey / 255, grey / 255, grey / 255)
+                    cr.paint()
+                    drawn.draw(cr)
+                    surface.flush()
+                    data, stride = bytes(surface.get_data()), surface.get_stride()
+                    key = f"{state} {tint} {'dark' if dark else 'light'} {grey}"
+                    for l in labels:
+                        ok, b = l.compute_bounds(v.canvas)
+                        x0, y0 = int(b.get_x()), int(b.get_y())
+                        x1, y1 = int(b.get_x() + b.get_width()), int(b.get_y() + b.get_height())
+                        px = Counter()
+                        for y in range(y0, y1):
+                            row = data[y * stride + x0 * 4:y * stride + x1 * 4]
+                            px.update(zip(row[2::4], row[1::4], row[0::4]))
+                        bg = px.most_common(1)[0][0]  # the glass (or the chip) around the word
+                        out[f"{key}: {l.get_text()[:20]}"] = round(max(ratio(p, bg) for p in px), 2)
+                        blue = [p for p in px if p[2] - p[0] > 40 and p[2] > p[1]]  # the named things, in the accent
+                        if blue:
+                            out[f"{key}: accent"] = round(max(ratio(p, bg) for p in blue), 2)
+
+    def go():
+        Gtk.Settings.get_default().set_property("gtk-enable-animations", False)
+        app.press = ui.Press()
+        tell(news.ChecksOff(True))
+        CHOSEN.update(picks())
+        out["chosen"] = dict(CHOSEN)
+        measure("listening")
+        app.island.fold([(time.monotonic(), news.Voice(True, True, partial="search for the weather in Ahmedabad"))])
+        measure("words")
+        app.press = None
+        tell(news.Requested("find the biggest videos"), news.Planned(("Clicked Compose", 'Typed "hello"')))
+        measure("acting")
+        tell(news.Thinking())
+        measure("thinking")
+        app.island.fold([(time.monotonic(), Hover(True))])  # the pointer holds each ending while it is read
+        app.island.fold([(time.monotonic() + 60, news.Halted(True, "the Stop button"))])  # held past its 1.6 s
+        measure("stopped")
+        tell(news.Requested("y"))
+        app.island.fold([(time.monotonic() + 60, news.Halted(False, "the mouse"))])
+        measure("paused")
+        tell(news.Requested("z"), news.Finished("word " * 60))
+        measure("done")
+        tell(news.Requested("z"), news.Failed("Konsole is protected"))
+        measure("error")
+        app.tell(news.Asking(news.Card("Send this email to Asha?", 3, True, False, time.monotonic(),
+                                       time.monotonic() + 30)))
+        app._drain()
+        pump(0.8)
+        measure("card")
+
+    event_loop(go)
+""")
+
+
+@needs_gtk
+def test_broadway_every_word_on_the_island_reads_at_aa_in_the_glass_picked_for_each_backdrop_with_and_without_blur(
+        broadway):
+    from do_it.island.glass import DARK_BELOW, LIGHT_FROM
+
+    r = once(broadway, CONTRAST)
+    chosen = r.pop("chosen")
+    assert chosen[f"{DARK_BELOW} from light"] is False and chosen[f"{DARK_BELOW - 1} from light"] is True
+    assert chosen[f"{LIGHT_FROM - 1} from dark"] is True and chosen[f"{LIGHT_FROM} from dark"] is False
+    assert chosen["0 from light"] is True and chosen["255 from dark"] is False
+    worst = {"light": DARK_BELOW, "dark": LIGHT_FROM - 1}  # the farthest each glass is held into the middle
+    for state in ("acting", "thinking", "words", "listening", "paused", "stopped", "done", "error", "card"):
+        for blur in ("blur", "solo"):
+            for glass, greys in (("light", (worst["light"], LIGHT_FROM, 255)), ("dark", (0, DARK_BELOW - 1, worst["dark"]))):
+                for grey in greys:
+                    assert any(k.startswith(f"{state} {blur} {glass} {grey}:") for k in r), (state, blur, glass, grey)
+        for glass in ("light", "dark"):
+            for grey in (0, 255):
+                assert any(k.startswith(f"{state} dense {glass} {grey}:") for k in r), (state, glass, grey)
+    assert any(k.endswith(": accent") and " light " in k for k in r) and any(k.endswith(": accent") and " dark " in k for k in r), \
+        "the named things are measured in both glasses"
+    assert any("Yes" in k for k in r) and any("Checks off" in k or "checks" in k.lower() for k in r), r
+    low = {k: v for k, v in r.items() if v < 4.5}
+    assert not low, low
+
+
+SHADE = APP + PREFIX + textwrap.dedent("""
+    from gi.repository import Adw
+    from do_it import news
+    from do_it.island import Tick
+    from do_it.island.glass import DARK_BELOW, LIGHT_FROM
+    from do_it.linux.app import island as island_app
+
+    class Frame:  # what the capture's feed holds: RGBX rows of the whole screen, here one grey, or two side by side
+        def __init__(self, seq, grey, area, right=None):
+            self.seq, self.width, self.height = seq, int(area.w), int(area.h)
+            half = self.width // 2
+            px = lambda g: bytes((g, g, g, 255))
+            self.pixels = (px(grey) * half + px(grey if right is None else right) * (self.width - half)) * self.height
+
+    def tell(*items):
+        for n in items:
+            app.tell(n)
+        app._drain()
+        pump(0.4)
+
+    def glass():
+        # Which glass it wears: what its words are painted in, and its tint in a corner with no words, over mid grey.
+        v = app.island._view
+        title = next(l for l in walk(v.new) if isinstance(l, Gtk.Label) and "ff-title" in l.get_css_classes())
+        c = title.get_color()
+        snap = Gtk.Snapshot()
+        v.canvas.do_snapshot(snap)
+        w, h = v.window.get_width(), v.window.get_height()
+        surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+        cr = cairo.Context(surface)
+        cr.set_source_rgb(0.5, 0.5, 0.5)
+        cr.paint()
+        snap.to_node().draw(cr)
+        surface.flush()
+        r = v.local(v.drawn.rect)
+        x, y = int(r.x + 30), int(r.y + r.h - 5)
+        tint = bytes(surface.get_data())[y * surface.get_stride() + x * 4 + 1]
+        return {"dark": v.window.has_css_class("dark"), "dense": v.shade.wear.dense, "words": round((c.red + c.green + c.blue) / 3, 2), "tint": tint}
+
+    def up():
+        tell(news.Requested("send hello"), news.Planned(('Clicked Compose', 'Typed "hello"')))
+        wait(lambda: app.island._view.new.get_width() > 0)
+        pump(0.6)
+
+    def down():
+        tell(news.Finished("ok"))
+        app.island.fold([(time.monotonic() + 3600, Tick())])
+        pump(2.6)  # hidden, then unmapped
+
+    def go():
+        Gtk.Settings.get_default().set_property("gtk-enable-animations", False)
+        styles = Adw.StyleManager.get_default()
+        styles.set_color_scheme(Adw.ColorScheme.FORCE_DARK)
+        up()
+        out["no frame, dark desktop"] = glass()
+        down()
+        styles.set_color_scheme(Adw.ColorScheme.FORCE_LIGHT)
+        up()
+        out["no frame, light desktop"] = glass()
+        v = app.island._view
+        v.blur = True  # the clear tint, as over a compositor that blurs
+        area = v.screen.area
+        frame = Frame(1, 30, area)
+        v.backdrop = lambda: (frame, area)
+        pump(1.0)
+        out["dark screen"] = glass()
+        frame.pixels = Frame(1, 240, area).pixels  # the same frame (seq): not read again
+        pump(1.0)
+        out["same frame"] = glass()
+        frame = Frame(2, 240, area)
+        pump(1.0)
+        out["bright screen"] = glass()
+        frame = Frame(3, (DARK_BELOW + LIGHT_FROM) // 2, area)
+        pump(1.0)
+        out["middle screen"] = glass()
+        frame = Frame(4, DARK_BELOW - 1, area)
+        pump(1.0)
+        out["darker screen"] = glass()
+        frame = Frame(5, 20, area, right=160)
+        pump(2.0)
+        out["split screen"] = glass()
+        frame = Frame(6, 20, area)
+        pump(2.0)
+        out["whole again"] = glass()
+        turns, wear = [], v.wear
+        v.wear = lambda glass, now: (turns.append(time.monotonic()), wear(glass, now))
+        for seq in range(7, 37):  # a video cutting between dark and bright ten times a second
+            frame = Frame(seq, 250 if seq % 2 else 10, area)
+            pump(0.1)
+        v.wear = wear
+        out["turns"] = [round(b - a, 2) for a, b in zip(turns, turns[1:])]
+        out["hold"] = island_app.HOLD_S
+        down()
+        v.backdrop = lambda: None
+        up()
+        out["no frame again"] = glass()
+        out["reading while up"] = v.reads != 0
+        down()
+        out["reading while hidden"] = v.reads != 0
+
+    event_loop(go)
+""")
+
+
+@needs_gtk
+def test_broadway_the_island_wears_dark_glass_over_a_dark_screen_and_light_over_a_bright_one(broadway):
+    r = once(broadway, SHADE)
+    assert r["no frame, dark desktop"]["dark"] and not r["no frame, light desktop"]["dark"], \
+        "no frame: the desktop's own dark or light"
+    for name in ("no frame, dark desktop", "dark screen", "same frame", "darker screen"):
+        g = r[name]
+        assert g["dark"] and g["words"] > 0.9 and g["tint"] < 128, ("dark glass, light words", name, g)
+    for name in ("no frame, light desktop", "bright screen", "middle screen", "no frame again"):
+        g = r[name]
+        assert not g["dark"] and g["words"] < 0.1 and g["tint"] > 128, ("light glass, dark words", name, g)
+    assert r["same frame"]["dark"], "only a new frame is read"
+    assert r["split screen"]["dark"] and r["split screen"]["dense"], "a bright half under light words: denser glass"
+    assert r["split screen"]["tint"] < r["whole again"]["tint"] and not r["whole again"]["dense"]
+    assert all(gap >= r["hold"] - 0.05 for gap in r["turns"]), ("a video does not blink it", r["turns"])
+    assert r["reading while up"] and not r["reading while hidden"], "nothing is read while it is hidden"
+    assert not r["middle screen"]["dark"], "a screen between the thresholds keeps the glass it has"

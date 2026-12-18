@@ -53,6 +53,18 @@ def reviewer(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_real_settings(monkeypatch, tmp_path_factory):
+    """No test may read the user's own settings (their rules, consequences, phone) or config file: they would change
+    what a test proves on their machine only."""
+    from do_it import config
+    from do_it.linux.app import state
+
+    home = tmp_path_factory.mktemp("home")
+    monkeypatch.setattr(state, "settings_path", lambda: home / ".do-it" / "app.json")
+    monkeypatch.setattr(config, "CONFIG_PATHS", [home / ".config" / "do-it" / "config.toml", Path("do-it.toml")])
+
+
+@pytest.fixture(autouse=True)
 def no_real_input_watch(monkeypatch):
     """No test may read the real keyboard and mouse: a watch built without its own fake reader sees nothing."""
     from do_it.linux import monitor

@@ -10,7 +10,8 @@ home / back / recents, which app is in front, and the finger on the glass that i
 the user to watch and for Do It's ink; the laptop never acts on it.
 
 The model names the device per call: do_it_observe(on="phone"), do_it_act(on="phone", lines=[...]), with the laptop's
-verbs in phone-frame pixels plus home, back, recents, transfer "path" and open "App".
+verbs in phone-frame pixels plus home, back, recents, transfer "path", transfer clipboard, open "App" and
+mirror on|off|left|center|right (Do It's own mirror window shown, closed or moved).
 
 Modules starting with "_" are private to this package: tests/test_phone_scaffold.py fails if anything else in
 src/do_it imports them. Nothing here is imported unless cfg.phone_enabled.
