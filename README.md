@@ -224,7 +224,7 @@ Without a Gemini key, risky acts by Claude are reviewed by a separate Claude ses
 
 **Settings** (from the panel or the tray) hold the brain, the Claude model, the speech language and engine, Always listening and Wake word, Speak answers, your name for signing messages, your rules, the Phone switch, and what to do before risky acts: **Never do it** (test mode, the default), **Ask me first**, or **Do it when I ask**. They are saved in `~/.do-it/app.json`, readable only by you.
 
-**Advanced.** A TOML config file (`~/.config/do-it/config.toml`) and `DO_IT_<FIELD>` environment variables set the rest, such as `protected_apps` (Konsole, Orca, Do It's own windows, password managers, polkit agents, and pinentry by default; your list adds to these), `consequences`, `reviewer`, and `review_timeout_s` (default 10 s, so a timed-out review counts as no). See [docs/linux.md](docs/linux.md) and [docs/safety.md](docs/safety.md).
+**Advanced.** A TOML config file (`~/.config/do-it/config.toml`) and `DO_IT_<FIELD>` environment variables set the rest, such as `protected_apps` (Konsole, Orca, Do It's own windows, password managers, polkit agents, and pinentry by default; your list adds to these), `consequences`, `reviewer`, and `review_timeout_s` (default 10), so a review that has not answered in 10 s counts as no. See [docs/linux.md](docs/linux.md) and [docs/safety.md](docs/safety.md).
 
 ## Benchmarks
 
