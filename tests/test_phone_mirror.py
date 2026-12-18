@@ -219,7 +219,7 @@ def test_no_hyprland_is_why_not():
 
     m = Mirror("R5CX00FAKE", 1600, spawn=desk.spawn, clients=gone, dispatch=desk.dispatch, monitors=desk.monitors)
     got = m.show(PORTRAIT)
-    assert isinstance(got, str) and "Hyprland" in got
+    assert isinstance(got, str) and "Hyprland" in got and "KWin" in got
 
 
 def test_a_window_that_never_appears_is_why_not(monkeypatch):
@@ -341,3 +341,71 @@ def test_close_ends_only_our_scrcpy():
     m.close()
     assert desk.children[0].poll() is not None and m.window() is None
     assert desk.others[0]["pid"] == 1234 and len(desk.children) == 1
+
+
+# ---- KDE Plasma / KWin -----------------------------------------------------------------------------------------------
+def test_kwin_mirror_places_moves_and_keeps_above_pinned_borderless():
+    desk = Desk(appear_after=1)
+    placed: list[tuple] = []
+
+    def place_window(address, x, y, w, h, *, pin=True, borderless=True, keep_above=True):
+        placed.append((address, x, y, w, h, pin, borderless, keep_above))
+        desk.at = [round(x), round(y)]
+        desk.window_size = (round(w), round(h))
+        return True
+
+    m = Mirror("R5CX00FAKE", 1600, spawn=desk.spawn, clients=desk.clients, monitors=desk.monitors,
+               place_window=place_window)
+    win = m.show(S26)
+    x, y, w, h = placement((0.0, 30.0, 1920.0, 1050.0), S26)
+    assert isinstance(win, Window) and win.rect == pytest.approx((x, y, w, h))
+    assert placed == [("0xmirror", x, y, w, h, True, True, True)]
+    assert desk.dispatched == []
+
+    # Idempotent show does not re-place:
+    m.show(S26)
+    assert len(placed) == 1
+
+    # Move to center and close/re-show keeps center:
+    win_center = m.move(S26, "center")
+    cx, cy, cw, ch = placement((0.0, 30.0, 1920.0, 1050.0), S26, side="center")
+    assert win_center.rect == pytest.approx((cx, cy, cw, ch))
+    assert placed[-1] == ("0xmirror", cx, cy, cw, ch, True, True, True)
+    m.close()
+    m.show(S26)
+    assert placed[-1] == ("0xmirror", cx, cy, cw, ch, True, True, True)
+
+
+def test_kwin_place_window_failure_still_returns_window():
+    desk = Desk()
+
+    def refuse(*args, **kwargs):
+        return False
+
+    m = Mirror("R5CX00FAKE", 1600, spawn=desk.spawn, clients=desk.clients, monitors=desk.monitors,
+               place_window=refuse)
+    win = m.show(PORTRAIT)
+    assert isinstance(win, Window) and m._placed == ""
+
+
+def test_desk_mirror_wires_kde_hyprland_and_unsupported_cleanly(monkeypatch):
+    from do_it.linux import hyprland, kwin
+    from do_it.phone.phone import desk_mirror
+
+    monkeypatch.setattr("do_it.linux.desktop", lambda: "kde")
+    m_kde = desk_mirror("SER1", 1600, "Phone", None)
+    assert isinstance(m_kde, Mirror)
+    assert m_kde.clients is kwin.clients
+    assert m_kde.monitors is kwin.monitors
+    assert m_kde.place_window is kwin.place_window
+    assert m_kde.dispatch is None
+
+    monkeypatch.setattr("do_it.linux.desktop", lambda: "hyprland")
+    m_hypr = desk_mirror("SER1", 1600, "Phone", None)
+    assert isinstance(m_hypr, Mirror)
+    assert m_hypr.dispatch is not None
+    assert m_hypr.place_window is None
+    _ = hyprland
+
+    monkeypatch.setattr("do_it.linux.desktop", lambda: "gnome")
+    assert desk_mirror("SER1", 1600, "Phone", None) is None

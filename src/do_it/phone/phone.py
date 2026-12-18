@@ -253,7 +253,7 @@ class Phone:
             self._mirror = None
         if self._mirror is None:
             self._mirror = self._mirror_of(self._serial, size, self._name(), self._corner())
-        if isinstance(shown := self._mirror.show(self._screen()), str):
+        if self._mirror is not None and isinstance(shown := self._mirror.show(self._screen()), str):
             log.info("the phone mirror is not shown: %s", shown)
         self._mirror_moved()
 
@@ -687,8 +687,25 @@ def hidden(now: PhoneNow) -> str:
     return r.why if r is not None and (r.hides or r.fence is Fence.UNKNOWN) else ""
 
 
-def desk_mirror(serial: str, max_size: int, title: str, corner: float | None) -> Mirror:
-    """The mirror on this desktop: scrcpy as a tracked child, its window found and placed over Hyprland's IPC."""
+def desk_mirror(serial: str, max_size: int, title: str, corner: float | None) -> Mirror | None:
+    """The mirror on this desktop: scrcpy as a tracked child, its window found and placed via Hyprland or KWin."""
+    from ..linux import desktop
+
+    kind = desktop()
+    if kind not in ("hyprland", "kde"):
+        return None
+
+    def spawn(argv: list[str]) -> subprocess.Popen:
+        env = {**os.environ, "SDL_RENDER_VSYNC": "0"}
+        return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                env=env)
+
+    if kind == "kde":
+        from ..linux import kwin
+
+        return Mirror(serial, max_size, spawn=spawn, clients=kwin.clients, monitors=kwin.monitors,
+                      place_window=kwin.place_window, title=title, corner=corner)
+
     from ..linux import hyprland
 
     def dispatch(command: str) -> str:
@@ -698,11 +715,6 @@ def desk_mirror(serial: str, max_size: int, title: str, corner: float | None) ->
         if (reply := hyprland.order(f"/dispatch {command}", path)) != "ok":
             raise RuntimeError(f"hyprland refused {command!r}: {reply}")
         return reply
-
-    def spawn(argv: list[str]) -> subprocess.Popen:
-        env = {**os.environ, "SDL_RENDER_VSYNC": "0"}
-        return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                env=env)
 
     return Mirror(serial, max_size, spawn=spawn, clients=lambda: hyprland.ask("j/clients"), dispatch=dispatch,
                   monitors=lambda: hyprland.ask("j/monitors"), title=title, corner=corner)

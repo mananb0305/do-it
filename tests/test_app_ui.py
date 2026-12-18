@@ -232,6 +232,107 @@ def test_text_goes_beside_the_window_the_user_is_in_but_never_one_of_do_its_own(
     assert ui.active_window(None) is None, "no Hyprland"
 
 
+class FakeKWin:
+    def __init__(self, monitors=None, docks=None, clients=None, active=None):
+        self._monitors = monitors if monitors is not None else [
+            {"name": "DP-1", "x": 0, "y": 0, "width": 2560, "height": 1440, "scale": 1.0,
+             "transform": 0, "reserved": [0, 0, 0, 0], "focused": False},
+            {"name": "eDP-1", "x": 2560, "y": 0, "width": 2880, "height": 1620, "scale": 1.5,
+             "transform": 0, "reserved": [0, 32, 0, 48], "focused": True},
+        ]
+        self._docks = docks if docks is not None else []
+        self._clients = clients if clients is not None else []
+        self._active = active
+        self.focused: list[str] = []
+
+    def monitors(self):
+        return self._monitors
+
+    def docks(self):
+        return self._docks
+
+    def clients(self):
+        return self._clients
+
+    def active(self):
+        return self._active
+
+    def focus(self, address):
+        self.focused.append(address)
+        return True
+
+
+@needs_gtk
+def test_kwin_island_screen_tracks_focused_monitor_and_avoids_floating_plasma_docks():
+    from do_it.island import Rect
+    from do_it.island.motion import GAP, Shape, capsule_for
+
+    # Floating Plasma panel at bottom centre (not touching bottom edge, and no reserved band):
+    docks = [
+        {"cls": "plasmashell", "caption": "", "geo": [2560, 0, 1920, 32], "output": "eDP-1"},  # top bar
+        {"cls": "plasmashell", "caption": "", "geo": [3100, 1004, 840, 60], "output": "eDP-1"},  # floating bottom dock
+        {"cls": "plasmashell", "caption": "", "geo": [2560, 1020, 200, 56], "output": "eDP-1"},  # side widget
+        {"cls": "do-it-overlay", "caption": "", "geo": [3200, 900, 600, 120], "output": "eDP-1"},  # ours: ignored
+        {"cls": "plasmashell", "caption": "", "geo": [600, 950, 1000, 60], "output": "DP-1"},  # other monitor
+    ]
+    kwin_desk = FakeKWin(docks=docks)
+    kwin_desk._monitors[1]["reserved"] = [0, 32, 0, 0]
+    s = ui.island_screen(kwin_desk)
+    assert (s.name, s.area, s.band, s.bottom, s.dock) == ("eDP-1", Rect(2560, 0, 1920, 1080), 32, 0, 1004.0)
+    pill = capsule_for(Shape.PILL, s).rect
+    assert pill.y + pill.h == 1004.0 - GAP
+
+    # Bottom reserved zone without a dock still keeps above PlacementArea bottom:
+    kwin_reserved = FakeKWin(docks=[])
+    s2 = ui.island_screen(kwin_reserved)
+    assert (s2.band, s2.bottom, s2.dock) == (32, 48, None)
+
+    # KWin failure falls back to GDK monitor 0 (or None when headless without display):
+    broken = FakeKWin()
+    broken.monitors = lambda: (_ for _ in ()).throw(RuntimeError("dbus down"))
+    try:
+        from gi.repository import Gdk
+        has_display = Gdk.Display.get_default() is not None
+    except Exception:
+        has_display = False
+    if has_display:
+        assert ui.island_screen(broken) is not None
+
+
+@needs_gtk
+def test_kwin_active_window_and_delegation(monkeypatch):
+    from do_it.linux import kwin as kwin_mod
+    from do_it.linux.app.desk import KWin
+
+    firefox = {"class": "firefox", "at": [40, 80], "size": [1100, 720]}
+    assert ui.active_window(FakeKWin(active=firefox)) == (40.0, 80.0, 1100.0, 720.0)
+    assert ui.active_window(FakeKWin(active=None)) is None
+    assert ui.active_window(FakeKWin(active={**firefox, "class": "do-it-panel"})) is None
+    assert ui.active_window(FakeKWin(active={**firefox, "class": "do-it-overlay"})) is None
+
+    broken = FakeKWin()
+    broken.active = lambda: (_ for _ in ()).throw(RuntimeError("dbus down"))
+    assert ui.active_window(broken) is None
+
+    monkeypatch.setattr(kwin_mod, "is_available", lambda: True)
+    monkeypatch.setattr(kwin_mod, "monitors", lambda: [{"name": "eDP-1"}])
+    monkeypatch.setattr(kwin_mod, "clients", lambda: [{"address": "{1}"}])
+    monkeypatch.setattr(kwin_mod, "active_window", lambda: firefox)
+    monkeypatch.setattr(kwin_mod, "docks", lambda: [{"cls": "plasmashell"}])
+    monkeypatch.setattr(kwin_mod, "focus_window", lambda addr: addr == "{1}")
+
+    kw = KWin()
+    assert kw.monitors() == [{"name": "eDP-1"}]
+    assert kw.clients() == [{"address": "{1}"}]
+    assert kw.active() == firefox
+    assert kw.docks() == [{"cls": "plasmashell"}]
+    assert kw.focus("{1}") is True
+
+    monkeypatch.setattr(kwin_mod, "is_available", lambda: False)
+    with pytest.raises(RuntimeError):
+        KWin()
+
+
 # ------------------------------------------------------- Live mode's voice
 class FakePlayer:
     """A pw-play that keeps what it is fed. With `block`, a write waits until the player is killed."""
@@ -1011,6 +1112,64 @@ def test_a_spoken_task_leaves_focus_where_the_user_has_it(tmp_path):
     app.panel, app.hypr = Panel(visible=True), panel_desk(panel_focused=False)
     app.submit("open firefox")
     assert not app.panel.get_visible() and app.hypr.dispatched == []
+
+
+@needs_gtk
+def test_kwin_panel_step_aside_focuses_previous_window_on_current_desktop(tmp_path):
+    ws1, ws2 = {"id": 1, "name": "1"}, {"id": 2, "name": "2"}
+    clients = [
+        {"address": "{panel}", "class": "do-it-panel", "mapped": True, "workspace": ws1, "focusHistoryID": 0},
+        {"address": "{overlay}", "class": "do-it-overlay", "mapped": True, "workspace": ws1, "focusHistoryID": 1},
+        {"address": "{code-ws2}", "class": "code", "mapped": True, "workspace": ws2, "focusHistoryID": 2},
+        {"address": "{hidden}", "class": "konsole", "mapped": False, "workspace": ws1, "focusHistoryID": 3},
+        {"address": "{orca}", "class": "orca-ide", "mapped": True, "workspace": ws1, "focusHistoryID": 4},
+        {"address": "{firefox}", "class": "firefox", "mapped": True, "workspace": ws1, "focusHistoryID": 5},
+    ]
+    app, runner = talking_app(tmp_path, [])
+    desk = FakeKWin(clients=clients)
+    app.panel, app.hypr = Panel(visible=True), desk
+    app.submit("open firefox")
+    assert runner.tasks == ["open firefox"]
+    assert not app.panel.get_visible()
+    assert desk.focused == ["{orca}"]
+
+    # Spoken task when user is already focused in another window leaves focus untouched:
+    unfocused = FakeKWin(clients=[{**c, "focusHistoryID": 1 if c["address"] == "{panel}" else 0 if c["address"] == "{orca}" else c["focusHistoryID"]} for c in clients])
+    app.panel, app.hypr = Panel(visible=True), unfocused
+    app.submit("open firefox")
+    assert unfocused.focused == []
+
+
+@needs_gtk
+def test_startup_selects_hypr_or_kwin_from_desktop_and_survives_unavailable_kwin(tmp_path, monkeypatch):
+    monkeypatch.setattr(ui.Adw.Application, "do_startup", lambda self: None)
+    monkeypatch.setattr(ui.DoItApp, "hold", lambda self: None)
+    monkeypatch.setattr(ui, "layer_shell", lambda: None)
+    monkeypatch.setattr(ui, "PanelWindow", lambda app: Panel())
+    monkeypatch.setattr(ui, "Island", lambda *a, **k: Island())
+    monkeypatch.setattr(ui, "InkLayer", lambda ls: SimpleNamespace(mode="none", on_answer=None, stops=None,
+                                                                   on_question=None, shown_since=0))
+    monkeypatch.setattr(ui, "TagLayer", lambda *a, **k: None)
+    monkeypatch.setattr(ui.phone_name, "PhoneNameLayer", lambda *a, **k: None)
+
+    sentinel_kwin = object()
+    monkeypatch.setattr(ui, "desktop", lambda: "kde")
+    monkeypatch.setattr(ui, "KWin", lambda: sentinel_kwin)
+    app = ui.DoItApp(make_tray=None, path=tmp_path / "kde-ok" / "app.json")
+    app.do_startup()
+    assert app.hypr is sentinel_kwin
+
+    monkeypatch.setattr(ui, "KWin", lambda: (_ for _ in ()).throw(RuntimeError("no dbus")))
+    app_fail = ui.DoItApp(make_tray=None, path=tmp_path / "kde-fail" / "app.json")
+    app_fail.do_startup()
+    assert app_fail.hypr is None
+
+    sentinel_hypr = object()
+    monkeypatch.setattr(ui, "desktop", lambda: "hyprland")
+    monkeypatch.setattr(ui, "Hypr", lambda: sentinel_hypr)
+    app_hypr = ui.DoItApp(make_tray=None, path=tmp_path / "hypr" / "app.json")
+    app_hypr.do_startup()
+    assert app_hypr.hypr is sentinel_hypr
 
 
 class LiveTaskRunner(TaskRunner):

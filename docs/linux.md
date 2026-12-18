@@ -4,14 +4,15 @@ Everything the [README](../README.md) leaves out: what works on which desktop, t
 
 ## What works where
 
-| | X11 | Wayland: KDE Plasma, GNOME | Wayland: Hyprland |
+| | X11 | Wayland: KDE Plasma | Wayland: GNOME | Wayland: Hyprland |
 |---|---|---|---|
-| Screen capture | `mss` | PipeWire stream from the ScreenCast portal, else `spectacle`, `grim`, `gnome-screenshot` or the Screenshot portal | same, through `xdg-desktop-portal-hyprland`, else `grim` |
-| Clicks and keys (`--live`) | XTEST | RemoteDesktop portal | Hyprland's virtual pointer and keyboard (no dialog) |
-| Esc twice, stop on touch | evdev, else XRecord | evdev | evdev |
-| Never touch protected apps (`protected_apps`, Konsole by default) | not enforced | KDE: checked with KWin before every event. GNOME: not enforced | checked with Hyprland's IPC before every event |
-| Accessibility (element under the pointer) | AT-SPI | AT-SPI (best effort: many Wayland apps do not know their screen position) | AT-SPI (best effort) |
-| Display layout | RandR | `kscreen-doctor`, `wlr-randr`, else XWayland | `wlr-randr`, else XWayland |
+| Screen capture | `mss` | PipeWire stream from the ScreenCast portal, else `spectacle`, `grim` or the Screenshot portal | PipeWire stream from the ScreenCast portal, else `gnome-screenshot` or the Screenshot portal | same, through `xdg-desktop-portal-hyprland`, else `grim` |
+| Clicks and keys (`--live`) | XTEST | RemoteDesktop portal | RemoteDesktop portal | Hyprland's virtual pointer and keyboard (no dialog) |
+| Esc twice, stop on touch | evdev, else XRecord | evdev | evdev | evdev |
+| Never touch protected apps (`protected_apps`, Konsole by default) | not enforced | checked with KWin before every event | not enforced | checked with Hyprland's IPC before every event |
+| Accessibility (element under the pointer) | AT-SPI | AT-SPI (best effort: many Wayland apps do not know their screen position) | AT-SPI (best effort: many Wayland apps do not know their screen position) | AT-SPI (best effort) |
+| Display layout | RandR | `kscreen-doctor`, `wlr-randr`, else XWayland | `wlr-randr`, else XWayland | `wlr-randr`, else XWayland |
+| The island, ink & phone mirror (`do-it app`) | panel and tray only (no layer-shell) | `gtk4-layer-shell` (KWin blurs behind it, floats above Plasma panels); KWin mirror placement | panel and tray only (no `gtk4-layer-shell`) | `gtk4-layer-shell` (Hyprland blurs behind it, floats above docks); Hyprland mirror placement |
 
 **One-time setup.** `do-it doctor` checks each item and prints the fix for your desktop.
 
@@ -38,7 +39,7 @@ Start a new Claude Code session and ask it to use do-it. `--live` needs the `inp
 
 `do-it app` runs Do It as a desktop app (GTK4 and libadwaita through PyGObject: `pip install -e ".[app]"` on top of your distribution's `gtk4`, `libadwaita` and `gtk4-layer-shell`). It has five surfaces:
 
-- **The island**, a see-through glass capsule at the bottom centre of the screen, just above a dock (a `gtk4-layer-shell` surface, so it needs a Wayland compositor with layer-shell, such as Hyprland; the compositor blurs what is behind it, through GTK 4.24's ext-background-effect-v1, with no compositor rule to add; without that blur the glass is frosty instead). It turns dark over dark windows and light over bright ones, read from the screen just around it in the frames Do It already captures; before there is a frame it follows the desktop's dark or light preference. It shows listening, thinking, the step in progress with its count, "Clicking by itself · N" while a standing order runs, a Yes/No question before a consequence, done, and a red "Stopped". Its Stop button stops everything. Without layer-shell (X11) there is no island; the tray and the panel show the same state.
+- **The island**, a see-through glass capsule at the bottom centre of the screen, just above a panel or dock (a `gtk4-layer-shell` surface, so it needs a Wayland compositor with layer-shell, such as Hyprland or KDE Plasma / KWin; the compositor blurs what is behind it, through GTK 4.24's ext-background-effect-v1, with no compositor rule to add; without that blur the glass is frosty instead). On both Hyprland and KDE Plasma it tracks the focused monitor and floats above any bottom panel or dock. It turns dark over dark windows and light over bright ones, read from the screen just around it in the frames Do It already captures; before there is a frame it follows the desktop's dark or light preference. It shows listening, thinking, the step in progress with its count, "Clicking by itself · N" while a standing order runs, a Yes/No question before a consequence, done, and a red "Stopped". Its Stop button stops everything. Without layer-shell (X11 or GNOME) there is no island; the tray and the panel show the same state.
 - **Do It's cursor**: a yellow cursor that glides to each target and ripples on a click, with a name tag beside it ("Clicking Send", "Clicking by itself", "Stopped. It is yours."). Your own pointer is borrowed for a few milliseconds per click and put back where you left it; GTK 4 buttons are pressed through accessibility without touching it.
 - **The panel**, a chat where each request is a path of steps, with a text entry and a mic button. A correction forks the path and leaves what was cut beside it, struck through.
 - **Settings**: the brain, the speech language and engine, Always listening, Speak answers, risky acts and keys.
@@ -64,7 +65,7 @@ A first run shows three skippable screens: the mic, how to talk, and a first thi
 
 **Opening and switching apps.** The act lines `open "app"` and `focus "app or window title"` do it in one step. `open` matches the installed desktop entries by name, generic name, command or id ("chrome" finds Chromium when no Chrome is installed), starts that entry and waits for its window; several matches start nothing and are listed. `focus` raises the window with Hyprland `focuswindow`. Apps in `protected_apps` are refused by both, and `open` never starts a terminal emulator.
 
-**Knows your desk.** Before it looks at the screen the model gets a short profile of this machine: Hyprland binds and workspaces, the windows on each, and the installed apps. `do-it profile` prints exactly what it gets. Only read-only, non-secret sources are used: never the environment, `.env`, other home files, a bind's command, the hostname or the user name.
+**Knows your desk.** Before it looks at the screen the model gets a short profile of this machine: Hyprland binds and workspaces or KDE Plasma global shortcuts and virtual desktops, the windows on each, and the installed apps. `do-it profile` prints exactly what it gets. Only read-only, non-secret sources are used: never the environment, `.env`, other home files, a bind's command, the hostname or the user name.
 
 **Spoken answers.** **Speak answers** in Settings reads aloud Claude's final answer, an error, or the question it is waiting on (never the steps). It is off by default, because the text is sent to Deepgram (English, Aura 2) or Sarvam (Indian languages, Bulbul) and uses your credit. Playback is `pw-play` (or `pacat`). While it speaks, and for 0.3 s after, the mic hears silence, so it never takes its own voice for you.
 
@@ -85,6 +86,10 @@ Older Hyprland (`hyprland.conf`):
 bind = SUPER, Z, exec, do-it app --talk-start
 bindr = SUPER, Z, exec, do-it app --talk-stop
 ```
+
+KDE Plasma (**System Settings -> Keyboard -> Shortcuts -> Add New -> Command or Script**):
+
+- Add a shortcut (for example `Meta+Z`) running `do-it app --talk-start` and another shortcut (or a release/script wrapper) running `do-it app --talk-stop`, since Plasma command shortcuts trigger on key press. `--toggle-panel`, `--stop`, `--confirm` and `--quit` can be bound the same way, or you can invoke the app's `talk-toggle` action over D-Bus (`gdbus call --session --dest dev.doit.app --object-path /dev/doit/app --method org.gtk.Actions.Activate talk-toggle '[]' '{}'`).
 
 Use the full path (`$PWD/.venv/bin/do-it`) if `do-it` is not on your `PATH`. Esc twice and the island's Stop button need no bind.
 
@@ -118,7 +123,7 @@ Android turns Wireless debugging off when the phone leaves that Wi-Fi network, a
 
 **The less safe way.** With the phone plugged in by USB, `adb tcpip 5555`, then unplugging it and running `adb connect <phone-ip>:5555`, also works and needs no pairing. It opens adb on port 5555 to every device on that network, unencrypted, until the phone restarts. Only the Allow prompt stands between another device on that network and your phone. Do It never runs it. Prefer Wireless debugging.
 
-If the phone is not ready, Do It says why and what to do ("unlock the phone and tap Allow...") instead of retrying. With the phone linked, a mirror of its screen opens near the top right of your screen (up to 120 fps over USB and 60 fps over Wi-Fi, with OpenGL, zero video buffer and `SDL_RENDER_VSYNC=0` on Hyprland), with rounded corners like your phone's and your phone's name in a small pill just above it; that is where you watch it work. Ask Do It to close the mirror and it does (`mirror off`); ask again and it comes back (`mirror on`). Ask it to put the mirror on the left, in the middle or on the right of your screen and it moves it there (`mirror left`, `mirror center`, `mirror right`), with the name pill above it; the mirror comes back on that side when it is shown again. Drawing on the phone opens it again too.
+If the phone is not ready, Do It says why and what to do ("unlock the phone and tap Allow...") instead of retrying. With the phone linked, a mirror of its screen opens near the top right of your screen on Hyprland and KDE Plasma (up to 120 fps over USB and 60 fps over Wi-Fi, with OpenGL, zero video buffer and `SDL_RENDER_VSYNC=0`), floating, pinned across desktops, borderless, kept above other windows (with rounded corners on Hyprland) and your phone's name in a small pill just above it; that is where you watch it work. Ask Do It to close the mirror and it does (`mirror off`); ask again and it comes back (`mirror on`). Ask it to put the mirror on the left, in the middle or on the right of your screen and it moves it there (`mirror left`, `mirror center`, `mirror right`), with the name pill above it; the mirror comes back on that side when it is shown again. Drawing on the phone opens it again too.
 
 **What it does on the phone.** Taps, double taps, long presses, swipes and slow drags (a video's trim handles), interactive UI controls listed via Android accessibility (`uiautomator dump`, so `click @"Name"` taps phone buttons by name and password fields are detected), typing in any language and emoji (each text goes in as one paste, so it lands whole; it stays in the phone's clipboard), `press ctrl+a` to select a text field's text (then `press backspace` clears it), Home, Back and Recents, `open "App"` by the name on your phone, and `transfer "~/Videos/goa.mp4"`, which copies a photo, video or music file from your home folder into the phone's Movies/Do It folder, where the gallery and Instagram's picker find it. `transfer clipboard` sends the picture you copied on the laptop (it needs `wl-paste`, from wl-clipboard): it is saved in ~/Pictures/Do It first, then sent the same way. When the phone's screen stays completely static on a live stream, Do It falls back to a masked `screencap` instead of reporting no picture. Posting, sharing, sending, deleting and paying follow Risky acts, the same as on the laptop: a card waits for your Yes on the island, with its ring drawn round the button on the mirror. Ask "how do I..." and it draws on the mirror for you to tap yourself. "Go back on my phone", "go home on my phone" and "scroll down on my phone" skip the model.
 

@@ -870,3 +870,15 @@ def test_observe_on_the_phone_through_mcp(monkeypatch, tmp_path):
             text, image = await m.call_tool("do_it_observe", {})
             assert "phone" not in json.loads(text.text)
     asyncio.run(run())
+
+
+def test_phone_connect_handles_missing_desk_mirror_cleanly(monkeypatch, tmp_path):
+    async def run():
+        async with phoned(monkeypatch, tmp_path, linked=False) as d:
+            d.s.phone._mirror_of = lambda *a: None
+            await look(d)
+            assert d.s.phone._mirror is None
+            assert d.s.phone.mirror_label() is None
+            out = await act(d, "mirror on")
+            assert out == ["mirror on (error: there is no phone mirror)"], out
+    asyncio.run(run())

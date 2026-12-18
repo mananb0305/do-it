@@ -148,11 +148,12 @@ def place(address: str, rect: Rect, radius: int) -> list[str]:
 
 class Mirror:
     def __init__(self, serial: str, max_size: int, *, spawn: Callable[[list[str]], Child],
-                 clients: Callable[[], list[dict]], dispatch: Callable[[str], object],
-                 monitors: Callable[[], list[dict]], binary: str = "scrcpy", title: str = TITLE,
-                 corner: float | None = None) -> None:
+                 clients: Callable[[], list[dict]], dispatch: Callable[[str], object] | None = None,
+                 monitors: Callable[[], list[dict]], place_window: Callable[..., object] | None = None,
+                 binary: str = "scrcpy", title: str = TITLE, corner: float | None = None) -> None:
         self.serial, self.max_size, self.binary, self.title, self.corner = serial, max_size, binary, title, corner
         self.spawn, self.clients, self.dispatch, self.monitors = spawn, clients, dispatch, monitors
+        self.place_window = place_window
         self._child: Child | None = None
         self._placed = ""  # the address Do It placed: never moved again, so the user's own move sticks
         self.side = "right"  # where it is placed: the last `move`, kept for when it is shown again
@@ -182,16 +183,21 @@ class Mirror:
                     return "the phone mirror did not appear"
                 time.sleep(FIND_POLL_S)
             area = work_area(self.monitors())
-        except (OSError, ValueError, RuntimeError) as exc:
+        except Exception as exc:
             log.info("the phone mirror cannot be shown: %s", exc)
-            return "the phone mirror needs Hyprland"
+            return "the phone mirror needs Hyprland or KDE KWin"
         if area is None or size is None:
             return win
         rect = placement(area, size, side=self.side)
         try:
-            for command in place(win.address, rect, rounding(rect, self.corner)):
-                self.dispatch(command)
-        except Exception as exc:  # a dispatch form Hyprland refuses: the mirror is still there to watch
+            if self.place_window is not None:
+                if self.place_window(win.address, *rect, pin=True, borderless=True, keep_above=True) is False:
+                    log.warning("could not place the phone mirror")
+                    return win
+            elif self.dispatch is not None:
+                for command in place(win.address, rect, rounding(rect, self.corner)):
+                    self.dispatch(command)
+        except Exception as exc:  # a dispatch form the compositor refuses: the mirror is still there to watch
             log.warning("could not place the phone mirror: %s", exc)
             return win
         self._placed = win.address

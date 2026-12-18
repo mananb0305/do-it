@@ -38,7 +38,8 @@ from ...island import Look  # noqa: E402
 from ...island.motion import Rect  # noqa: E402
 from ...safety.user_rules import UserRules, compile_rules  # noqa: E402
 from . import AUDIO_RATE, Failed, Heard, OnEvent, Runner, Said, Voice  # noqa: E402
-from .desk import Hypr, active_window, give_back_focus, island_screen  # noqa: E402,F401
+from .. import desktop  # noqa: E402
+from .desk import Hypr, KWin, active_window, give_back_focus, island_screen  # noqa: E402,F401
 from .state import APP_ID, APP_NAME, CONSEQUENCES, LANGUAGES, Settings, settings_path  # noqa: E402,F401
 from .sounds import Chimes  # noqa: E402
 from .conversation import spoken_error  # noqa: E402
@@ -499,11 +500,18 @@ class DoItApp(Adw.Application):
         Adw.Application.do_startup(self)
         self.hold()  # closing the panel must not end the app: it lives in the tray
         self.panel = PanelWindow(self)
-        if self.hypr is None and os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
-            try:
-                self.hypr = Hypr()
-            except RuntimeError:
-                log.warning("Hyprland IPC not reachable; the island goes on the first monitor")
+        if self.hypr is None:
+            kind = desktop()
+            if kind == "hyprland":
+                try:
+                    self.hypr = Hypr()
+                except Exception:
+                    log.warning("Hyprland IPC not reachable; the island goes on the first monitor")
+            elif kind == "kde":
+                try:
+                    self.hypr = KWin()
+                except Exception:
+                    log.warning("KWin IPC not reachable; the island goes on the first monitor")
         self.island = Island(layer_shell(), Intents(stop=lambda: self.activate_action("stop", None),
                                                     answer=self.answer_card, details=lambda: self.panel.present()),
                              screen=lambda: island_screen(self.hypr), backdrop=self.backdrop)

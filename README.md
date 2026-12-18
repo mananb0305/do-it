@@ -6,7 +6,7 @@
   <a href="https://github.com/mananb0305/do-it/actions/workflows/ci.yml"><img src="https://github.com/mananb0305/do-it/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
   <img src="https://img.shields.io/badge/python-3.11%2B-3776ab?logo=python&logoColor=white" alt="Python 3.11+">
-  <img src="https://img.shields.io/badge/Linux-Hyprland%20%7C%20Wayland%20%7C%20X11-black?logo=linux&logoColor=white" alt="Linux: Hyprland, Wayland, X11">
+  <img src="https://img.shields.io/badge/Linux-Hyprland%20%7C%20KDE%20Plasma%20%7C%20Wayland%20%7C%20X11-black?logo=linux&logoColor=white" alt="Linux: Hyprland, KDE Plasma, Wayland, X11">
 </p>
 
 <p align="center">
@@ -25,7 +25,7 @@
 
 Do It is a voice and screen agent for the Linux desktop. Say what you want; it looks at your screen, plans with **Claude Code** on your own Claude subscription (or **Gemini Live**), and clicks, types, scrolls and switches apps for you.
 
-It is built for Hyprland first, works on other Wayland desktops and X11, and stops the moment you press Esc twice or click. Your own mouse stays free while it works.
+It is built for Hyprland and KDE Plasma, works on other Wayland desktops and X11, and stops the moment you press Esc twice or click. Your own mouse stays free while it works.
 
 ## Features
 
@@ -42,7 +42,7 @@ It is built for Hyprland first, works on other Wayland desktops and X11, and sto
 - **Instant simple commands.** "Scroll down", "switch to workspace 3", "close window", "new tab", "undo" run the moment the words are heard, with no model call.
 - **Click by name.** "Click Save" runs with no model, in under 50 ms from your words to the press, when exactly one control in the window in front has that name (GTK and Qt apps on Hyprland, and Chromium with accessibility on; `do-it doctor` says how). Say "show numbers" to badge every control, then "click 7". On a linked Android phone, Do It reads interactive UI controls too so `click @"Name"` taps phone buttons by name. "Go to example.com" opens the page in the browser you use.
 - **Repeats by itself.** For one step done over and over (a click game, a key pressed on every change), the model arms a *standing order* and Do It watches the screen at up to 30 frames a second and acts with no model turn per action. That is how it reaches 875 clicks a minute.
-- **Knows your desk.** It reads your Hyprland binds, workspaces and windows, opens or focuses apps by name ("open Spotify", "switch to Firefox") in one step instead of typing into a launcher, and keeps apps it opens in its own workspace so windows never land under the phone mirror or beside protected apps.
+- **Knows your desk.** It reads your Hyprland binds or KDE Plasma shortcuts, workspaces and windows, opens or focuses apps by name ("open Spotify", "switch to Firefox") in one step instead of typing into a launcher, and keeps apps it opens in its own workspace so windows never land under the phone mirror or beside protected apps.
 - **Draws to teach.** Ask how to do something and it circles, points, highlights and labels on screen, one step at a time, without clicking anything.
 - **Watches for a moment.** "Take the photo when we both smile" arms an order that asks a vision model about part of the screen and presses the shutter once it is true (needs a Gemini key).
 - **Doesn't click what moved.** Right before a click, Do It checks that the target still looks the way the model saw it (tolerating continuously animating video previews/thumbnails so media editors stay clickable); if the page shifted, it looks again instead of clicking the wrong thing. With Gemini Live a tool call sent twice still acts once, and a "done" after an act that changed nothing gets a note to check first.
@@ -138,7 +138,7 @@ Use the full path to `.venv/bin/do-it` if it is not on your `PATH`. `do-it app` 
 
 ## Configuration
 
-**Keys.** Do It reads keys from the environment it starts in (your shell, or `env =` lines in your Hyprland config). Set only what you use; `.env.example` lists the names.
+**Keys.** Do It reads keys from the environment it starts in (your shell, `~/.config/environment.d/*.conf` on KDE Plasma, or `env =` lines in your Hyprland config). Set only what you use; `.env.example` lists the names.
 
 | Variable | Used for |
 |---|---|
