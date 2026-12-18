@@ -1,0 +1,679 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Do It: Voice and screen control for your Linux desktop</title>
+  <meta name="description" content="Voice and screen control for KDE Plasma, Hyprland, and your Android phone, powered by Claude Code or Gemini Live. Adaptive glass island, local standing orders, and two-tier safety.">
+  <meta name="theme-color" content="#0b0c10">
+  <link rel="canonical" href="https://mananb0305.github.io/do-it/">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="social.png">
+
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Do It">
+  <meta property="og:url" content="https://mananb0305.github.io/do-it/">
+  <meta property="og:title" content="Do It: Talk to your Linux desktop">
+  <meta property="og:description" content="Voice and screen control for KDE Plasma, Hyprland, and your Android phone, powered by Claude Code or Gemini Live.">
+  <meta property="og:image" content="https://mananb0305.github.io/do-it/social.png">
+
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Do It: Talk to your Linux desktop">
+  <meta name="twitter:description" content="Voice and screen control for KDE Plasma, Hyprland, and your Android phone, powered by Claude Code or Gemini Live.">
+  <meta name="twitter:image" content="https://mananb0305.github.io/do-it/social.png">
+
+  <link rel="stylesheet" href="site.css">
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "SoftwareApplication",
+        "name": "Do It",
+        "applicationCategory": "UtilitiesApplication",
+        "operatingSystem": "Linux",
+        "license": "https://opensource.org/license/mit",
+        "url": "https://mananb0305.github.io/do-it/",
+        "downloadUrl": "https://github.com/mananb0305/do-it",
+        "softwareRequirements": "Python 3.11+, Linux (Hyprland, KDE Plasma, Wayland, or X11)",
+        "description": "Voice and screen agent for the Linux desktop and linked Android phones, powered by Claude Code or Gemini Live."
+      },
+      {
+        "@type": "VideoObject",
+        "name": "Do It clicking 712 squares per minute in real time",
+        "description": "Real-time one-take screen recording of Do It arming a local standing order (reflex) via Claude and clicking lit blue squares at 712 clicks/min with 0 misses.",
+        "thumbnailUrl": "https://mananb0305.github.io/do-it/social.png",
+        "contentUrl": "https://mananb0305.github.io/do-it/media/do-it-click-grid.mp4",
+        "embedUrl": "https://mananb0305.github.io/do-it/#video",
+        "uploadDate": "2026-04-01T00:00:00Z",
+        "duration": "PT82S"
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header" id="top">
+    <div class="container header-inner">
+      <a class="brand" href="#top" aria-label="Do It home">
+        <img src="icon.svg" alt="" width="28" height="28">
+        <span class="brand-name">Do It</span>
+      </a>
+
+      <nav class="nav-desktop" aria-label="Primary">
+        <a href="#demo">Interactive demo</a>
+        <a href="#capabilities">Capabilities</a>
+        <a href="#video">Video &amp; speed</a>
+        <a href="#quickstart">Quick start</a>
+      </nav>
+
+      <div class="header-actions">
+        <a class="btn btn-primary btn-sm" href="https://github.com/mananb0305/do-it" target="_blank" rel="noopener">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+            <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/>
+          </svg>
+          <span>GitHub</span>
+        </a>
+        <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="mobile-nav" aria-label="Toggle navigation">
+          <span class="nav-toggle-bars" aria-hidden="true"></span>
+        </button>
+      </div>
+    </div>
+
+    <nav class="mobile-nav" id="mobile-nav" aria-label="Mobile navigation" hidden>
+      <a href="#demo">Interactive demo</a>
+      <a href="#capabilities">Capabilities</a>
+      <a href="#video">Video &amp; speed</a>
+      <a href="#quickstart">Quick start</a>
+      <a href="https://github.com/mananb0305/do-it" target="_blank" rel="noopener">GitHub repository</a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section class="hero">
+      <div class="container hero-grid">
+        <div class="hero-copy">
+          <h1>Talk to your Linux desktop.</h1>
+          <p class="hero-sub">Voice and screen control for KDE Plasma, Hyprland, and your Android phone, powered by Claude Code or Gemini Live.</p>
+          <div class="hero-ctas">
+            <a class="btn btn-primary" href="#quickstart">Quick start</a>
+            <a class="btn btn-secondary" href="#demo">Try interactive demo</a>
+          </div>
+        </div>
+
+        <div class="hero-media">
+          <div class="window-shell">
+            <div class="window-bar">
+              <div class="window-dots" aria-hidden="true">
+                <span></span><span></span><span></span>
+              </div>
+              <span class="window-title">do-it · Hyprland 0.57</span>
+              <a class="replay-badge" href="#video">
+                <span class="pulse-dot" aria-hidden="true"></span>
+                <span>Watch 82 s video</span>
+              </a>
+            </div>
+            <div class="window-viewport">
+              <img
+                src="media/do-it-demo.gif"
+                alt="Real-time recording of Do It arming a standing order and clicking lit blue squares on a Linux desktop."
+                width="860"
+                height="484"
+                loading="eager"
+                decoding="async">
+              <div class="glass-reflection" aria-hidden="true"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="demo">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <p class="eyebrow">Interactive simulator</p>
+            <h2>See the glass island and cursor in motion.</h2>
+          </div>
+          <p class="section-desc">Pick a spoken command on the left, test Yes/No confirmation, or press Esc twice to stop an active run.</p>
+        </div>
+
+        <div class="sim-layout">
+          <div class="sim-controls">
+            <div class="compositor-switch" role="group" aria-label="Compositor mode">
+              <button type="button" class="comp-btn is-active" data-compositor="hyprland">Hyprland 0.57</button>
+              <button type="button" class="comp-btn" data-compositor="kde">KDE Plasma 6</button>
+            </div>
+
+            <div class="scenario-list" role="listbox" aria-label="Interactive scenarios">
+              <button type="button" class="scenario-btn is-active" data-scenario="chromium" role="option" aria-selected="true">
+                <span class="scenario-quote">"Open Chromium and YouTube"</span>
+                <span class="scenario-meta">Fast-path app launch, yellow cursor glide, window focus</span>
+              </button>
+
+              <button type="button" class="scenario-btn" data-scenario="phone" role="option" aria-selected="false">
+                <span class="scenario-quote">"Send this video to my phone"</span>
+                <span class="scenario-meta">Side-by-side scrcpy mirror, adb transfer, masked banking lock</span>
+              </button>
+
+              <button type="button" class="scenario-btn" data-scenario="confirm" role="option" aria-selected="false">
+                <span class="scenario-quote">"Send this reply?"</span>
+                <span class="scenario-meta">Tier 2 review badge, interactive Yes / No island card</span>
+              </button>
+
+              <button type="button" class="scenario-btn" data-scenario="reflex" role="option" aria-selected="false">
+                <span class="scenario-quote">"Click the blue square"</span>
+                <span class="scenario-meta">Live 4x3 standing order (reflex) with clicks/min counter</span>
+              </button>
+            </div>
+
+            <div class="sim-telemetry" aria-live="polite">
+              <div class="telemetry-row">
+                <span class="telemetry-label">Compositor</span>
+                <span class="telemetry-val" id="sim-comp-label">Hyprland IPC + virtual pointer</span>
+              </div>
+              <div class="telemetry-row">
+                <span class="telemetry-label">Route</span>
+                <span class="telemetry-val" id="sim-route-label">Fast path · 0 model turns</span>
+              </div>
+              <div class="telemetry-row">
+                <span class="telemetry-label">Kill switch</span>
+                <span class="telemetry-val">Click Stop or press <kbd>Esc</kbd> <kbd>Esc</kbd></span>
+              </div>
+            </div>
+          </div>
+
+          <div class="sim-stage" id="sim-stage" tabindex="0" aria-label="Interactive Linux desktop and Android phone simulator">
+            <div class="desk-topbar">
+              <div class="desk-top-left">
+                <span class="desk-ws-group">
+                  <span class="ws-pill is-active" id="ws-1">1</span>
+                  <span class="ws-pill" id="ws-2">2</span>
+                  <span class="ws-pill" id="ws-3">3</span>
+                </span>
+                <span class="desk-env" id="desk-env-text">Hyprland 0.57 · DP-1</span>
+              </div>
+              <div class="desk-top-right">
+                <span class="desk-status-pill" id="desk-status-pill">Claude Code · MCP ready</span>
+                <span class="desk-tray-dot" title="Do It tray active" aria-hidden="true"></span>
+              </div>
+            </div>
+
+            <div class="desk-workspace">
+              <div class="desk-main-area">
+                <!-- Background Terminal Window -->
+                <div class="desk-win win-terminal" id="win-terminal">
+                  <div class="desk-win-bar">
+                    <span class="win-label">terminal · ~/do-it</span>
+                    <span class="win-tag">workspace 1</span>
+                  </div>
+                  <div class="win-body mono-body">
+                    <div class="term-line"><span class="t-muted">$</span> do-it app</div>
+                    <div class="term-line t-muted" id="term-log-1">[island] gtk4-layer-shell bound on DP-1</div>
+                    <div class="term-line t-muted" id="term-log-2">[guard] tier 1 rules + tier 2 review armed</div>
+                    <div class="term-line t-amber" id="term-log-3">[voice] listening for command...</div>
+                  </div>
+                </div>
+
+                <!-- Chromium / Mail Window -->
+                <div class="desk-win win-chromium" id="win-chromium" aria-hidden="true">
+                  <div class="desk-win-bar">
+                    <span class="win-label" id="chromium-title">Chromium</span>
+                    <span class="win-tag" id="chromium-badge">AT-SPI on</span>
+                  </div>
+                  <div class="chromium-urlbar">
+                    <span class="url-lock" aria-hidden="true"></span>
+                    <span class="url-text" id="chromium-url">about:blank</span>
+                  </div>
+                  <div class="win-body chromium-body" id="chromium-body">
+                    <div class="yt-skeleton" id="yt-view">
+                      <div class="yt-header">
+                        <span class="yt-chip is-lit">YouTube</span>
+                        <span class="yt-search" id="yt-search-text">Search</span>
+                      </div>
+                      <div class="yt-grid">
+                        <div class="yt-card"><div class="yt-thumb"></div><div class="yt-line"></div></div>
+                        <div class="yt-card"><div class="yt-thumb"></div><div class="yt-line"></div></div>
+                        <div class="yt-card"><div class="yt-thumb"></div><div class="yt-line"></div></div>
+                      </div>
+                    </div>
+
+                    <div class="mail-view" id="mail-view" hidden>
+                      <div class="mail-header">
+                        <span>Reply to Alex</span>
+                        <span class="mail-pill">Compose · Mail</span>
+                      </div>
+                      <p class="mail-draft">Hi Alex, attached the Linux demo build and timing logs. Let me know if the 120 fps mirror looks clean on your end.</p>
+                      <div class="mail-actions">
+                        <button type="button" class="mail-discard">Discard</button>
+                        <button type="button" class="mail-send" id="sim-send-btn">Send</button>
+                      </div>
+                      <div class="mail-sent-banner" id="mail-sent-banner" hidden>Message sent after confirmation</div>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Files / Video Transfer Window -->
+                <div class="desk-win win-files" id="win-files" hidden>
+                  <div class="desk-win-bar">
+                    <span class="win-label">Videos · ~/Videos</span>
+                    <span class="win-tag">non-secret</span>
+                  </div>
+                  <div class="win-body files-body">
+                    <div class="file-row is-selected" id="file-video-row">
+                      <span class="file-badge">MP4</span>
+                      <div class="file-meta">
+                        <strong>goa-trip.mp4</strong>
+                        <span>42.8 MB · ready for adb push</span>
+                      </div>
+                      <span class="file-status" id="transfer-progress-label">Queued</span>
+                    </div>
+                    <div class="transfer-track">
+                      <div class="transfer-fill" id="transfer-fill"></div>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Standing Order 4x3 Click Grid Window -->
+                <div class="desk-win win-reflex" id="win-reflex" hidden>
+                  <div class="desk-win-bar">
+                    <span class="win-label">Standing order · reflex click</span>
+                    <div class="reflex-stats">
+                      <span id="reflex-hits">0 hits</span>
+                      <span id="reflex-cpm">0 clicks/min</span>
+                      <button type="button" class="reflex-restart" id="reflex-restart-btn">Restart</button>
+                    </div>
+                  </div>
+                  <div class="win-body reflex-body">
+                    <div class="reflex-grid" id="reflex-grid" role="grid" aria-label="4 by 3 standing order click target grid">
+                      <div class="reflex-cell" data-idx="0"></div>
+                      <div class="reflex-cell" data-idx="1"></div>
+                      <div class="reflex-cell" data-idx="2"></div>
+                      <div class="reflex-cell" data-idx="3"></div>
+                      <div class="reflex-cell" data-idx="4"></div>
+                      <div class="reflex-cell" data-idx="5"></div>
+                      <div class="reflex-cell" data-idx="6"></div>
+                      <div class="reflex-cell" data-idx="7"></div>
+                      <div class="reflex-cell" data-idx="8"></div>
+                      <div class="reflex-cell" data-idx="9"></div>
+                      <div class="reflex-cell" data-idx="10"></div>
+                      <div class="reflex-cell" data-idx="11"></div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Side-by-Side Android scrcpy Mirror -->
+              <aside class="phone-mirror-wrap" id="phone-mirror-wrap" hidden aria-label="Android phone mirror">
+                <div class="phone-name-pill">
+                  <span>Pixel 8 · USB 120 fps</span>
+                  <button type="button" class="privacy-toggle" id="privacy-toggle-btn" title="Toggle protected banking app preview">Banking mask</button>
+                </div>
+                <div class="phone-bezel">
+                  <div class="phone-screen" id="phone-screen">
+                    <div class="phone-normal-view" id="phone-normal-view">
+                      <div class="phone-app-bar">Gallery · Movies/Do It</div>
+                      <div class="phone-gallery-card" id="phone-gallery-card">
+                        <div class="phone-video-thumb">
+                          <span>MP4</span>
+                        </div>
+                        <div class="phone-video-meta">
+                          <strong id="phone-file-name">Waiting for adb...</strong>
+                          <span id="phone-file-sub">Movies/Do It</span>
+                        </div>
+                      </div>
+                      <div class="phone-controls-note">click @"Share" · uiautomator</div>
+                    </div>
+
+                    <div class="phone-masked-view" id="phone-masked-view" hidden>
+                      <div class="masked-box">
+                        <span class="masked-label">PROTECTED APP MASKED</span>
+                        <p>Banking and password apps render grey (#808080) to the model; taps and keys are blocked.</p>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </aside>
+            </div>
+
+            <!-- Gliding Do It Cursor + Ripple + Name Tag -->
+            <div class="doit-ripple" id="doit-ripple" aria-hidden="true"></div>
+            <div class="doit-cursor-layer" id="doit-cursor-layer" aria-hidden="true">
+              <svg class="doit-cursor-svg" width="20" height="24" viewBox="-2 -2 20 24">
+                <polygon points="0,0 1.6,17.5 6.3,13.0 12.8,12.6" fill="#ffc23d" stroke="#241a00" stroke-width="1.5" stroke-linejoin="round"/>
+              </svg>
+              <div class="doit-cursor-tag" id="doit-cursor-tag">Clicking Chromium</div>
+            </div>
+
+            <!-- Real Do It Glass Island -->
+            <div class="glass-island-dock">
+              <div class="glass-island" id="glass-island" data-state="listening">
+                <div class="island-top-row">
+                  <div class="island-icon-slot" id="island-icon-slot">
+                    <canvas id="island-waveform" width="26" height="18" aria-hidden="true"></canvas>
+                    <span class="island-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+                    <svg class="island-cursor-glyph" width="14" height="18" viewBox="-1 -1 16 20" aria-hidden="true">
+                      <polygon points="0,0 1.6,15.5 5.8,11.6 11.4,11.2" fill="#ffc23d"/>
+                    </svg>
+                    <svg class="island-check-glyph" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+                      <path d="M3 8.5l3.2 3.2L13 4.8" fill="none" stroke="#22c55e" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                    <span class="island-question-glyph" aria-hidden="true">?</span>
+                    <span class="island-stop-glyph" aria-hidden="true"></span>
+                  </div>
+
+                  <div class="island-text-slot">
+                    <div class="island-headline">
+                      <strong id="island-title">Listening</strong>
+                      <span class="island-detail" id="island-detail">Open <span class="entity">Chromium</span> and <span class="entity">YouTube</span></span>
+                    </div>
+                  </div>
+
+                  <div class="island-right-slot">
+                    <span class="island-counter" id="island-counter" hidden>1/3</span>
+                    <button type="button" class="island-stop-btn" id="island-stop-btn" aria-label="Stop Do It">
+                      <span class="stop-square" aria-hidden="true"></span>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="island-confirm-row" id="island-confirm-row" hidden>
+                  <div class="island-confirm-meta">
+                    <span class="tier2-badge" id="tier2-badge">Tier 2 · Gemini review: safe</span>
+                    <p class="confirm-prompt" id="confirm-prompt">Click "Send" in Reply to Alex?</p>
+                    <div class="confirm-timer-track"><div class="confirm-timer-bar" id="confirm-timer-bar"></div></div>
+                  </div>
+                  <div class="island-confirm-actions">
+                    <button type="button" class="island-no-btn" id="island-no-btn">No</button>
+                    <button type="button" class="island-yes-btn" id="island-yes-btn">Yes</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="capabilities">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <p class="eyebrow">Built for Linux</p>
+            <h2>Five subsystems, one quiet capsule.</h2>
+          </div>
+          <p class="section-desc">Native layer-shell visuals, dual-compositor awareness, Android control, and hardware-enforced stops.</p>
+        </div>
+
+        <div class="bento-grid">
+          <article class="bento-card bento-wide">
+            <div class="bento-copy">
+              <h3>Adaptive Glass Island</h3>
+              <p>A <code>gtk4-layer-shell</code> capsule centered above your dock. It samples pixels around its border so dark glass flips to frosted light over bright pages, highlights named apps in blue, and asks Yes or No before risky acts.</p>
+              <div class="mini-states" role="group" aria-label="Island state preview">
+                <span class="state-chip">Listening</span>
+                <span class="state-chip">Thinking</span>
+                <span class="state-chip">Clicking by itself</span>
+                <span class="state-chip">Waiting for you</span>
+                <span class="state-chip state-chip-stop">Stopped</span>
+              </div>
+            </div>
+            <div class="bento-media">
+              <img src="media/do-it-island-faces.png" alt="Seven states of the Do It glass island: Listening, Thinking, Typing step 2 of 3, Clicking by itself, Done, Stopped, and Waiting for you." loading="lazy" decoding="async">
+            </div>
+          </article>
+
+          <article class="bento-card bento-tall">
+            <div class="bento-copy">
+              <h3>Dual-Compositor Native</h3>
+              <p>Auto-detects your session at launch and reads binds, virtual desktops, and active windows without touching <code>.env</code> or secrets.</p>
+              <div class="compositor-compare">
+                <div class="comp-spec">
+                  <strong>KDE Plasma 6 KWin</strong>
+                  <span>RemoteDesktop + ScreenCast portal, KWin IPC focus, <code>kscreen-doctor</code>, <code>gtk4-layer-shell</code> blur</span>
+                </div>
+                <div class="comp-spec">
+                  <strong>Hyprland 0.57</strong>
+                  <span>Virtual pointer and keyboard (zero dialog), <code>hyprctl</code> IPC, Lua and <code>hyprland.conf</code> binds</span>
+                </div>
+              </div>
+            </div>
+          </article>
+
+          <article class="bento-card">
+            <div class="bento-copy">
+              <h3>Laptop + Android Phone in One Session</h3>
+              <p>Link Android over USB (<code>scrcpy</code> up to 120 fps) or Wi-Fi Wireless debugging (60 fps). Tap buttons by <code>click @"Name"</code>, push media via <code>transfer</code> to <code>Movies/Do It</code>, and keep banking or password apps masked grey.</p>
+              <div class="chip-row">
+                <span class="tech-chip">adb + scrcpy</span>
+                <span class="tech-chip">120 fps OpenGL</span>
+                <span class="tech-chip">transfer clipboard</span>
+              </div>
+            </div>
+          </article>
+
+          <article class="bento-card">
+            <div class="bento-copy">
+              <h3>Two-Tier Safeguard &amp; Esc x2 Kill Switch</h3>
+              <p>Tier 1 rules block passwords, card numbers, and dangerous shell lines. Tier 2 asks a second model from the other family. Press Esc twice or click Stop to release every held key instantly.</p>
+            </div>
+            <div class="bento-media bento-media-compact">
+              <img src="media/do-it-settings.png" alt="Do It settings window showing Checks toggle, Risky acts set to Never do it test mode, speech engine, and brain selector." loading="lazy" decoding="async">
+            </div>
+          </article>
+
+          <article class="bento-card">
+            <div class="bento-copy">
+              <h3>Fast-Path &amp; AT-SPI Direct Press</h3>
+              <p>Common commands (<code>scroll down</code>, <code>switch to workspace 3</code>, <code>close window</code>, <code>new tab</code>) skip the model entirely. When AT-SPI names a unique control, <code>"Click Save"</code> presses it directly under 50 ms without moving your mouse.</p>
+              <div class="fastpath-demo">
+                <code>"scroll down" -&gt; 0 model calls</code>
+                <code>"click Save"  -&gt; AT-SPI direct (&lt; 50 ms)</code>
+              </div>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="video">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <p class="eyebrow">Real-time recording</p>
+            <h2>82 seconds, unedited, measured on Linux.</h2>
+          </div>
+          <p class="section-desc">Claude arms one standing order (<code>reflex</code>), then Do It watches at 30 fps and clicks each blue square locally.</p>
+        </div>
+
+        <div class="video-bench-grid">
+          <div class="video-shell">
+            <video controls preload="metadata" playsinline poster="social.png">
+              <source src="media/do-it-click-grid.mp4" type="video/mp4">
+              Your browser does not support HTML5 video. <a href="media/do-it-click-grid.mp4">Download the 82 s MP4 recording</a>.
+            </video>
+          </div>
+
+          <div class="bench-stack">
+            <div class="bench-card bench-highlight">
+              <span class="bench-value">875 <small>clicks/min</small></span>
+              <strong class="bench-label">Best measured 60 s run</strong>
+              <p>0 misses, 68.5 ms median reaction from square lighting to registered click.</p>
+            </div>
+
+            <div class="bench-card">
+              <span class="bench-value">712 <small>clicks/min</small></span>
+              <strong class="bench-label">While screen-recording this video</strong>
+              <p>0 misses, 75 ms median reaction, 97 ms p90 during live 60 fps encode.</p>
+            </div>
+
+            <div class="bench-pair">
+              <div class="bench-card">
+                <span class="bench-value">588 <small>ms</small></span>
+                <strong class="bench-label">Speech to brain</strong>
+                <p>Median end-of-speech to request arrival (900 ms p90).</p>
+              </div>
+              <div class="bench-card">
+                <span class="bench-value">2.55 <small>s</small></span>
+                <strong class="bench-label">Request to first act</strong>
+                <p>Median planner start; 0 ms model wait on fast-path commands.</p>
+              </div>
+            </div>
+
+            <p class="bench-note">Measured on one Linux laptop running Hyprland 0.57 with the Claude brain. See <a href="benchmarks.md">benchmarks.md</a> to reproduce locally.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="quickstart">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <h2>Quick start</h2>
+          </div>
+          <p class="section-desc">Install once, run <code>do-it doctor</code> to check desktop permissions, and bind your push-to-talk key.</p>
+        </div>
+
+        <div class="tabs-shell">
+          <div class="tab-bar" role="tablist" aria-label="Quick start environments">
+            <button type="button" class="tab-btn is-active" role="tab" aria-selected="true" aria-controls="panel-kde" id="tab-kde" data-tab="kde">KDE Plasma</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-hyprland" id="tab-hyprland" data-tab="hyprland">Hyprland</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-mcp" id="tab-mcp" data-tab="mcp">MCP &amp; CLI</button>
+          </div>
+
+          <div class="tab-panel is-active" role="tabpanel" id="panel-kde" aria-labelledby="tab-kde">
+            <div class="code-grid">
+              <div class="code-card">
+                <div class="code-head">
+                  <span>1. System packages, input group, and app install</span>
+                  <button type="button" class="copy-btn" data-copy-target="code-kde-install">Copy</button>
+                </div>
+                <pre><code id="code-kde-install"># Arch Linux packages (use your distro equivalents on Fedora / Debian)
+sudo pacman -S --needed python gtk4 libadwaita gtk4-layer-shell gobject-introspection \
+  cairo pkgconf base-devel pipewire gst-plugin-pipewire
+
+# Allow Esc twice and stop-on-touch via /dev/input (log out and back in after)
+sudo usermod -aG input $USER
+
+git clone https://github.com/mananb0305/do-it &amp;&amp; cd do-it
+python -m venv .venv
+.venv/bin/pip install -e ".[app,voice-local]"
+.venv/bin/do-it doctor
+.venv/bin/do-it app</code></pre>
+              </div>
+
+              <div class="code-card">
+                <div class="code-head">
+                  <span>2. KDE Plasma shortcut (System Settings -&gt; Shortcuts)</span>
+                  <button type="button" class="copy-btn" data-copy-target="code-kde-bind">Copy</button>
+                </div>
+                <pre><code id="code-kde-bind"># Bind Meta+Z to toggle listening over D-Bus:
+gdbus call --session --dest dev.doit.app --object-path /dev/doit/app \
+  --method org.gtk.Actions.Activate talk-toggle '[]' '{}'
+
+# Or bind separate press / stop commands:
+do-it app --talk-start
+do-it app --stop</code></pre>
+              </div>
+            </div>
+          </div>
+
+          <div class="tab-panel" role="tabpanel" id="panel-hyprland" aria-labelledby="tab-hyprland" hidden>
+            <div class="code-grid">
+              <div class="code-card">
+                <div class="code-head">
+                  <span>1. System packages, Claude login, and app install</span>
+                  <button type="button" class="copy-btn" data-copy-target="code-hypr-install">Copy</button>
+                </div>
+                <pre><code id="code-hypr-install">sudo pacman -S --needed python gtk4 libadwaita gtk4-layer-shell gobject-introspection \
+  cairo pkgconf base-devel pipewire gst-plugin-pipewire grim
+
+sudo usermod -aG input $USER
+claude   # log in once for the default Claude Code brain
+
+git clone https://github.com/mananb0305/do-it &amp;&amp; cd do-it
+python -m venv .venv
+.venv/bin/pip install -e ".[app,voice-local]"
+.venv/bin/do-it doctor
+.venv/bin/do-it app</code></pre>
+              </div>
+
+              <div class="code-card">
+                <div class="code-head">
+                  <span>2. Hyprland push-to-talk keybind (hyprland.lua or hyprland.conf)</span>
+                  <button type="button" class="copy-btn" data-copy-target="code-hypr-bind">Copy</button>
+                </div>
+                <pre><code id="code-hypr-bind">-- Hyprland 0.57 (hyprland.lua)
+hl.bind("SUPER + Z", hl.dsp.exec_cmd("do-it app --talk-start"))
+hl.bind("SUPER + Z", hl.dsp.exec_cmd("do-it app --talk-stop"), { release = true })
+
+# Or classic hyprland.conf
+bind = SUPER, Z, exec, do-it app --talk-start
+bindr = SUPER, Z, exec, do-it app --talk-stop</code></pre>
+              </div>
+            </div>
+          </div>
+
+          <div class="tab-panel" role="tabpanel" id="panel-mcp" aria-labelledby="tab-mcp" hidden>
+            <div class="code-grid">
+              <div class="code-card">
+                <div class="code-head">
+                  <span>1. CLI dry-run and live terminal agent</span>
+                  <button type="button" class="copy-btn" data-copy-target="code-cli-run">Copy</button>
+                </div>
+                <pre><code id="code-cli-run">python3 -m venv .venv &amp;&amp; source .venv/bin/activate
+pip install -e ".[dev,voice]"
+do-it doctor
+
+# Preview commands with zero OS input injected
+do-it run --dry-run --text "open Firefox and check releases"
+
+# Live drive with Claude or any OpenRouter / Gemini model
+do-it run --live --text "search for Hyprland bindings" \
+  --provider gemini:gemini-3.1-flash-lite</code></pre>
+              </div>
+
+              <div class="code-card">
+                <div class="code-head">
+                  <span>2. Expose Do It as an MCP server for Claude Code or Codex</span>
+                  <button type="button" class="copy-btn" data-copy-target="code-mcp-add">Copy</button>
+                </div>
+                <pre><code id="code-mcp-add"># Register stdio MCP server with Claude Code
+claude mcp add do-it -- "$PWD/.venv/bin/do-it" mcp --live
+
+# Or run HTTP MCP with bearer auth
+export DO_IT_MCP_TOKEN="$(openssl rand -hex 32)"
+do-it mcp --http 127.0.0.1:8766 --live</code></pre>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <img src="icon.svg" alt="" width="22" height="22">
+        <span>Do It · MIT License</span>
+      </div>
+      <nav class="footer-links" aria-label="Documentation and repository">
+        <a href="https://github.com/mananb0305/do-it" target="_blank" rel="noopener">GitHub</a>
+        <a href="linux.md">linux.md</a>
+        <a href="safety.md">safety.md</a>
+        <a href="benchmarks.md">benchmarks.md</a>
+        <a href="cli.md">cli.md</a>
+        <a href="llms.txt">llms.txt</a>
+        <a href="https://github.com/mananb0305/do-it/blob/main/LICENSE" target="_blank" rel="noopener">MIT License</a>
+      </nav>
+    </div>
+  </footer>
+
+  <script src="site.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,27 @@
+# Do It
+
+> Voice and screen agent for the Linux desktop and Android phones, powered by Claude Code or Gemini Live.
+
+Do It watches your Linux screen, listens to your mic (Deepgram, Sarvam, local Whisper, or Gemini Live), plans with Claude Code on your existing login or Gemini Live, and acts with its own gliding yellow cursor while keeping your pointer free. Built natively for Hyprland and KDE Plasma (Wayland layer-shell glass island) and compatible with X11 and GNOME.
+
+- Website: https://mananb0305.github.io/do-it/
+- Source: https://github.com/mananb0305/do-it
+- License: MIT
+
+## Key Capabilities
+
+- **Adaptive Glass Island**: GTK4 + `gtk4-layer-shell` bottom-center capsule with live amber waveform, `#38bdf8` named-entity highlights, step counts, Yes/No consequence cards, and a red Stop button.
+- **Dual-Compositor Native**: Auto-detects Hyprland 0.57 (virtual pointer/keyboard + IPC) and KDE Plasma 6 KWin (RemoteDesktop/ScreenCast portals + KWin scripting), plus X11 and GNOME fallbacks.
+- **Laptop + Android Phone**: Links Android over USB (`scrcpy` up to 120 fps) or Wi-Fi Wireless debugging (up to 60 fps), supports `click @"Name"`, `transfer`, `transfer clipboard`, and masks banking/password apps.
+- **Standing Orders (`reflex`)**: Runs local 30 fps screen-watching loops with zero per-click model calls, reaching up to 875 clicks/min (0 misses, 68.5 ms median reaction).
+- **Two-Tier Safeguard**: Local deterministic rules + cross-family second-model review (Gemini reviews Claude, Claude reviews Gemini), explicit Yes/No confirmation for sends, deletes, and payments, protected app isolation, and `Esc Esc` hardware kill switch.
+- **Fast Path & AT-SPI**: Instant zero-model execution for common desktop commands (`scroll down`, `close window`, `switch to workspace 3`, `click Save`).
+
+## Documentation
+
+- [Home & Interactive Demo](https://mananb0305.github.io/do-it/index.html)
+- [Linux Desktop & Phone Guide](https://mananb0305.github.io/do-it/linux.md)
+- [Safety & Safeguard Architecture](https://mananb0305.github.io/do-it/safety.md)
+- [CLI, MCP Server & Act Grammar](https://mananb0305.github.io/do-it/cli.md)
+- [Benchmarks & Reproduction](https://mananb0305.github.io/do-it/benchmarks.md)
+- [Demo Recording Scripts](https://mananb0305.github.io/do-it/demo.md)
