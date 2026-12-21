@@ -1,6 +1,7 @@
 """Task store (SQLite): active / queued / done tasks, notes and history."""
 from __future__ import annotations
 
+import json
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -120,6 +121,31 @@ class TaskStore:
             (task_id, self.session, kind, text, time.time()),
         )
         self.db.commit()
+
+    def checkpoint(self, step: str, data: dict | None = None, task_id: int | None = None) -> None:
+        """Persist a structured step/verification checkpoint in history."""
+        if task_id is None:
+            active = self.active()
+            task_id = active.id if active else None
+        payload = json.dumps({"step": step, **(data or {})}, sort_keys=True)
+        self.log("checkpoint", payload, task_id=task_id)
+
+    def history(self, task_id: int | None = None, limit: int = 50) -> list[dict]:
+        """Return chronological history records (filtered by task_id if provided)."""
+        if task_id is None:
+            rows = self.db.execute(
+                "SELECT id, task_id, session, kind, text, created FROM history ORDER BY id DESC LIMIT ?",
+                (limit,),
+            )
+        else:
+            rows = self.db.execute(
+                "SELECT id, task_id, session, kind, text, created FROM history WHERE task_id=? ORDER BY id DESC LIMIT ?",
+                (task_id, limit),
+            )
+        return [
+            {"id": r[0], "task_id": r[1], "session": r[2], "kind": r[3], "text": r[4], "created": r[5]}
+            for r in reversed(list(rows))
+        ]
 
     def summary(self) -> str:
         lines = []

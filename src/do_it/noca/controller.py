@@ -20,6 +20,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from ..commands import quote
+from ..linux.cdp import CdpError, CdpRefused
 from ..mcp import Bridge, bearer_middleware, serve_asgi, validate_http_security, validate_token
 from ..server.session import InFlightError, StaleStateError
 
@@ -58,6 +59,10 @@ def _act_error(exc: Exception) -> JSONResponse:
         return _err(409, "stale_state", msg)
     if isinstance(exc, InFlightError):
         return _err(409, "in_flight", msg)
+    if isinstance(exc, (CdpRefused, PermissionError)):
+        return _err(403, "action_refused", msg)
+    if isinstance(exc, CdpError):
+        return _err(502, "browser_error", msg)
     lower = msg.lower()
     if any(tok in lower for tok in ("protected", "refused", "dry-run", "dry run", "consent", "not allowed", "not granted")):
         return _err(403, "action_refused", msg)
@@ -236,6 +241,64 @@ class NocaController:
             parts.append(quote(body["label"].strip()))
         return await self._run_act([" ".join(parts)], body)
 
+    async def browser_tabs(self, request: Request) -> JSONResponse:
+        try:
+            res = await self.bridge.call("browser_tabs", cdp_url=request.query_params.get("cdp_url"))
+            return JSONResponse({"data": res})
+        except Exception as exc:
+            return _act_error(exc)
+
+    async def browser_elements(self, request: Request) -> JSONResponse:
+        body = await _json_body(request) if request.method == "POST" else dict(request.query_params)
+        if isinstance(body, JSONResponse):
+            return body
+        try:
+            res = await self.bridge.call(
+                "browser_elements",
+                cdp_url=body.get("cdp_url"),
+                tab_id=body.get("tab_id"),
+                url_match=body.get("url_match"),
+            )
+            return JSONResponse({"data": res})
+        except Exception as exc:
+            return _act_error(exc)
+
+    async def browser_navigate(self, request: Request) -> JSONResponse:
+        body = await _json_body(request)
+        if isinstance(body, JSONResponse):
+            return body
+        if not body.get("url"):
+            return _err(400, "invalid_action", "`url` is required")
+        try:
+            res = await self.bridge.call("browser_navigate", **body)
+            return JSONResponse({"data": res})
+        except Exception as exc:
+            return _act_error(exc)
+
+    async def browser_fill(self, request: Request) -> JSONResponse:
+        body = await _json_body(request)
+        if isinstance(body, JSONResponse):
+            return body
+        if body.get("target") is None or body.get("value") is None:
+            return _err(400, "invalid_action", "`target` and `value` are required")
+        try:
+            res = await self.bridge.call("browser_fill", **body)
+            return JSONResponse({"data": res})
+        except Exception as exc:
+            return _act_error(exc)
+
+    async def browser_click(self, request: Request) -> JSONResponse:
+        body = await _json_body(request)
+        if isinstance(body, JSONResponse):
+            return body
+        if body.get("target") is None:
+            return _err(400, "invalid_action", "`target` is required")
+        try:
+            res = await self.bridge.call("browser_click", **body)
+            return JSONResponse({"data": res})
+        except Exception as exc:
+            return _act_error(exc)
+
 
 def build_app(bridge: Bridge, *, token: str | None = None, require_auth: bool = True):
     controller = NocaController(bridge)
@@ -257,6 +320,11 @@ def build_app(bridge: Bridge, *, token: str | None = None, require_auth: bool = 
         Route("/keyboard/press", controller.keyboard_press, methods=["POST"]),
         Route("/keyboard/hotkey", controller.keyboard_press, methods=["POST"]),
         Route("/pointer/click", controller.pointer_click, methods=["POST"]),
+        Route("/browser/tabs", controller.browser_tabs, methods=["GET"]),
+        Route("/browser/elements", controller.browser_elements, methods=["GET", "POST"]),
+        Route("/browser/navigate", controller.browser_navigate, methods=["POST"]),
+        Route("/browser/fill", controller.browser_fill, methods=["POST"]),
+        Route("/browser/click", controller.browser_click, methods=["POST"]),
     ]
     app = Starlette(routes=routes, lifespan=lifespan)
     if require_auth:

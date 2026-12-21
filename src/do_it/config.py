@@ -119,6 +119,9 @@ class Config:
     runs_dir: str = "runs"
     log_sessions: bool = False  # serve: write one JSONL timing log per app session to runs_dir
     data_dir: str = str(Path.home() / ".do-it")
+    cdp_url: str = ""  # optional Chromium CDP endpoint (e.g. http://127.0.0.1:9222)
+    persist_tasks: bool = False  # persist TaskStore SQLite under data_dir/tasks.db
+    verify: bool = False  # run post-task evidence verification after run completes
 
     key_envs: dict[str, list[str]] = field(default_factory=lambda: {k: list(v) for k, v in DEFAULT_KEY_ENVS.items()})
     base_urls: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_BASE_URLS))

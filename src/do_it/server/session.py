@@ -174,7 +174,8 @@ class Session:
         except RuntimeError:
             pass
         self.ring = FrameRing(cfg.ring_size)
-        self.tasks = TaskStore()
+        db_path = Path(cfg.data_dir) / "tasks.sqlite" if getattr(cfg, "persist_tasks", False) else ":memory:"
+        self.tasks = TaskStore(db_path, session=self.id)
         self.mode = "dry-run"
         self.modes = {"dry-run"}
         self.consent = False
@@ -1357,6 +1358,65 @@ class Session:
             laptop = await asyncio.to_thread(known_apps)
         self.safeguard.use_rules(compile_rules(items, [*laptop, *known(self.phone.apps)]))
 
+    async def _browser_op(self, op: str, **args) -> dict:
+        from ..linux import cdp
+
+        base = cdp.resolve_cdp_url(args.get("cdp_url") or self.cfg.cdp_url or None, default_if_unset=True)
+        mutating = op in {"browser_navigate", "browser_fill", "browser_click"}
+        idem = args.get("idempotency_key")
+        if mutating and idem is not None:
+            now_m = time.monotonic()
+            self._prune_idempotency(now_m)
+            if idem in self._idempotency:
+                self._idempotency.move_to_end(idem)
+                return self._idempotency[idem][1]
+            if idem in self._inflight_keys:
+                raise InFlightError("request with this idempotency_key is already in progress")
+        if mutating:
+            if args.get("state_id") is not None:
+                await self._check_state_id(args["state_id"], on="")
+            if self.mode != "drive":
+                raise PermissionError(f"{self.mode} mode: {op} is refused unless --live / drive mode is enabled")
+        tabs = await cdp.list_tabs(base)
+        if op == "browser_tabs":
+            return {"tabs": [{"id": t["id"], "title": t["title"], "url": t["url"]} for t in tabs]}
+        tab = cdp.pick_tab(tabs, tab_id=args.get("tab_id"), url_match=args.get("url_match"))
+        if rule_msg := (
+            self.safeguard.rules.windows(("chromium",), tab["title"])
+            or self.safeguard.rules.url(tab["url"])
+            or (self.safeguard.rules.url(str(args.get("url") or "")) if op == "browser_navigate" else None)
+        ):
+            raise cdp.CdpRefused(f"refused by user rule on tab {tab['title']!r}: {rule_msg.text}")
+        if idem is not None and mutating:
+            self._inflight_keys.add(idem)
+        try:
+            if op == "browser_elements":
+                res = await cdp.snapshot_elements(tab["ws_url"])
+                res["tab_id"] = tab["id"]
+            elif op == "browser_navigate":
+                res = await cdp.navigate(tab["ws_url"], str(args.get("url") or ""))
+                res["tab_id"] = tab["id"]
+            elif op == "browser_fill":
+                res = await cdp.fill_element(tab["ws_url"], args["target"], str(args.get("value", "")))
+                res["tab_id"] = tab["id"]
+            elif op == "browser_click":
+                target = args["target"]
+                if isinstance(target, str) and any(w in target.lower() for w in ("send", "submit", "post", "delete", "pay")):
+                    if self.cfg.consequences == "never":
+                        raise cdp.CdpRefused(f"refused by test mode (consequences=never): {target!r}")
+                res = await cdp.click_element(tab["ws_url"], target)
+                res["tab_id"] = tab["id"]
+            else:
+                raise ValueError(f"unknown browser op {op}")
+            if mutating and idem is not None:
+                now_m = time.monotonic()
+                self._idempotency[idem] = (now_m, res)
+                self._prune_idempotency(now_m)
+            return res
+        finally:
+            if mutating and idem is not None:
+                self._inflight_keys.discard(idem)
+
     async def call(self, op, **args):
         received = self.clock.now()
         received_mono = time.monotonic()
@@ -1407,6 +1467,8 @@ class Session:
                 return out
             case "roots":
                 return await asyncio.to_thread(self.roots)
+            case "browser_tabs" | "browser_elements" | "browser_navigate" | "browser_fill" | "browser_click":
+                return await self._browser_op(op, **args)
             case "tasks":
                 return [self.describe(t) for t in self.tasks.list()]
             case "task_status":

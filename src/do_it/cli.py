@@ -38,6 +38,7 @@ def _config_from_args(args) -> Config:
         "display": getattr(args, "display", None),
         "stt": getattr(args, "stt", None),
         "runs_dir": getattr(args, "runs_dir", None),
+        "cdp_url": getattr(args, "cdp_url", None),
     }
     cfg = load_config(getattr(args, "config", None), overrides)
     if getattr(args, "exclude_app", None):
@@ -383,7 +384,18 @@ async def _run_async(args, cfg: Config) -> int:
             out("nothing to do: pass --text or --voice/--voice-file")
             return 2
         out(f"task: {task_text}")
+        recorded_task = tasks.add(task_text, activate=True)
         result = await brain.run(task_text)
+        tasks.checkpoint("run_complete", {"status": result.status, "turns": result.turns, "summary": result.summary}, task_id=recorded_task.id)
+        if (getattr(args, "verify", False) or cfg.verify) and live and result.status in {"done", "max_turns"}:
+            ans = await verify_task_outcome(decider, task_text, result.summary, ring.latest(), tasks)
+            if ans is not None:
+                out(f"verify: probability={ans.probability} reason={ans.reason or 'n/a'}")
+                if ans.probability is not None and ans.probability < 0.5:
+                    result.status = "unverified"
+                    result.error = f"post-run verification failed ({ans.probability:.2f}): {ans.reason or 'goal not visible'}"
+        if result.status in {"done", "max_turns"}:
+            tasks.done(recorded_task.id)
     except KeyboardInterrupt:
         brain.halt("Ctrl+C")
         raise
@@ -455,6 +467,24 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
 
     brain._voice_task = asyncio.create_task(run_pipe())  # type: ignore[attr-defined]
     return await first
+
+
+async def verify_task_outcome(decider, task_text: str, summary: str, images, tasks=None):
+    """Post-task evidence check (NOCA Assessor pattern) using Decide step_done()."""
+    from .decide.base import step_done
+
+    q = step_done()
+    text = f"Goal: {task_text}\nObserved actions/summary: {summary or '(none)'}"
+    try:
+        answers = await decider.decide([q], text=text, images=images)
+    except Exception as exc:
+        if tasks is not None:
+            tasks.checkpoint("verify_error", {"error": str(exc)})
+        return None
+    ans = answers[0] if answers else None
+    if ans is not None and tasks is not None:
+        tasks.checkpoint("verify", {"probability": ans.probability, "reason": ans.reason or ""})
+    return ans
 
 
 def cmd_run(args) -> int:
@@ -575,6 +605,8 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--runs-dir")
     r.add_argument("--no-tap", action="store_true", help="do not install the listen-only input tap")
     r.add_argument("--quiet", action="store_true", help="hide mapped OS events")
+    r.add_argument("--verify", action="store_true", help="verify end state after run completes using step_done()")
+    r.add_argument("--cdp-url", help="optional Chromium CDP URL (e.g. http://127.0.0.1:9222)")
     r.set_defaults(func=cmd_run)
 
     d = sub.add_parser("doctor", help="check permissions, keys and providers")
@@ -609,7 +641,7 @@ def build_parser() -> argparse.ArgumentParser:
     mcp.add_argument("--ssl-certfile", help="TLS certificate path for HTTP/HTTPS mode")
     mcp.add_argument("--ssl-keyfile", help="TLS private key path for HTTP/HTTPS mode")
     mcp.set_defaults(func=cmd_mcp)
-    noca = sub.add_parser("noca", help="serve NVIDIA NOCA-compatible Computer Controller REST API")
+    noca = sub.add_parser("noca", help="serve NVIDIA NOCA-compatible Computer & Browser REST API")
     noca.add_argument("--host", default="127.0.0.1")
     noca.add_argument("--port", type=int, default=8000)
     noca.add_argument("--live", action="store_true",
@@ -617,6 +649,12 @@ def build_parser() -> argparse.ArgumentParser:
     noca.add_argument("--ssl-certfile", help="TLS certificate path")
     noca.add_argument("--ssl-keyfile", help="TLS private key path")
     noca.set_defaults(func=cmd_noca)
+    tk = sub.add_parser("tasks", help="list persisted tasks and recent verification checkpoints")
+    tk.add_argument("--config", help="TOML config path")
+    tk.add_argument("--db", help="path to tasks.sqlite (defaults to data_dir/tasks.sqlite)")
+    tk.add_argument("--limit", type=int, default=20, help="recent history rows to show")
+    tk.add_argument("--json", action="store_true", help="print tasks and history as JSON")
+    tk.set_defaults(func=cmd_tasks)
     app = sub.add_parser("app", help="Linux desktop app: tray, overlay, push to talk (or send a command to the running one)")
     commands = app.add_mutually_exclusive_group()
     for name in ("talk-start", "talk-stop", "talk-toggle", "toggle-panel", "stop", "confirm", "quit"):
@@ -673,6 +711,40 @@ def cmd_mcp(args):
 def cmd_noca(args):
     from .noca import run
     run(args.host, args.port, live=args.live, ssl_certfile=args.ssl_certfile, ssl_keyfile=args.ssl_keyfile)
+
+
+def cmd_tasks(args) -> int:
+    import json
+    from .tasks import TaskStore
+
+    cfg = _config_from_args(args) if getattr(args, "config", None) else load_config()
+    db_path = Path(args.db) if getattr(args, "db", None) else Path(cfg.data_dir) / "tasks.sqlite"
+    if not db_path.exists():
+        payload = {"db": str(db_path), "tasks": [], "history": []}
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(f"no task database at {db_path}")
+        return 0
+    store = TaskStore(db_path)
+    try:
+        items = [{"id": t.id, "title": t.title, "status": t.status} for t in store.list()]
+        hist = store.history(limit=args.limit)
+    finally:
+        store.close()
+    if args.json:
+        print(json.dumps({"db": str(db_path), "tasks": items, "history": hist}, indent=2))
+        return 0
+    print(f"Tasks ({db_path}):")
+    if not items:
+        print("  (none)")
+    for t in items[-args.limit :]:
+        print(f"  #{t['id']} [{t['status']}] {t['title']}")
+    if hist:
+        print("\nRecent checkpoints/history:")
+        for h in hist[-args.limit :]:
+            print(f"  #{h['task_id']} {h['kind']}: {h['text']}")
+    return 0
 
 
 def cmd_app(args):

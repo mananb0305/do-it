@@ -58,3 +58,24 @@ with httpx.Client(base_url="https://127.0.0.1:8000", verify=trust, headers=heade
 ```
 
 Pass `?root_id=phone:android` on `/screenshot/` or `"root_id": "phone:android"` in action payloads to inspect and control your linked Android device under the same `Safeguard`, `protected_apps`, and `Esc Esc` kill switch.
+
+## Chromium CDP Browser Bridge (Instant DOM & React Forms)
+
+If Chromium/Chrome runs with `--remote-debugging-port=9222` (or `DO_IT_CDP_URL` is set), `do-it doctor` detects it automatically (`Chromium CDP: ok`) and `do-it noca` exposes NOCA-style `/browser/*` routes without requiring `--force-renderer-accessibility`:
+
+- `GET /browser/tabs` — list open pages
+- `GET /browser/elements` / `POST /browser/elements` — visible interactive DOM controls (password values redacted)
+- `POST /browser/navigate` — `{"url": "https://..."}` (`http`/`https` only)
+- `POST /browser/fill` — `{"target": "Likes", "value": "...", "state_id": "...", "idempotency_key": "..."}` (React-safe native value setter; refuses password/sensitive fields and secret patterns)
+- `POST /browser/click` — `{"target": "Submit", ...}` (respects `--live`, `consequences`, and UserRules)
+
+## Persisted Task Checkpoints & Post-Run Verification
+
+```bash
+# Run with an independent end-state check (step_done() predicate) before exit
+.venv/bin/do-it run --live --verify --provider gemini:gemini-3.1-flash-lite --text "Open Chromium"
+
+# Inspect persisted tasks and verification checkpoints stored under ~/.do-it/tasks.sqlite
+.venv/bin/do-it tasks --json
+```
+

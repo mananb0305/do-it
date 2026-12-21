@@ -4,6 +4,7 @@ reachable."""
 from __future__ import annotations
 
 import shutil
+from pathlib import Path
 
 from . import desktop, session_type
 from .app.state import APP_NAME
@@ -165,6 +166,37 @@ def _chromium_row(clients: list[dict] | None = None, pages=None, enabled=None) -
     return ("Chromium a11y", "off", f"running {flag} {CHROMIUM_FLAG}; its web pages are not published{bus}")
 
 
+def _chromium_cdp_row(cdp_url: str | None = None) -> tuple[str, str, str]:
+    """Read-only check whether Chromium CDP is configured or running on loopback."""
+    from .cdp import CdpError, list_tabs_sync, resolve_cdp_url
+
+    url = resolve_cdp_url(cdp_url)
+    if url is None:
+        for cmdline in Path("/proc").glob("[0-9]*/cmdline"):
+            try:
+                args = cmdline.read_bytes().split(b"\0")
+            except OSError:
+                continue
+            for raw in args:
+                if raw.startswith(b"--remote-debugging-port="):
+                    try:
+                        port = int(raw.split(b"=", 1)[1].decode())
+                        if 1 <= port <= 65535:
+                            url = f"http://127.0.0.1:{port}"
+                            break
+                    except ValueError:
+                        continue
+            if url:
+                break
+    if not url:
+        return ("Chromium CDP", "optional", "unset (set DO_IT_CDP_URL or pass --remote-debugging-port=9222)")
+    try:
+        tabs = list_tabs_sync(url, timeout=0.4)
+        return ("Chromium CDP", "ok", f"{len(tabs)} tab(s) at {url}")
+    except (CdpError, ValueError) as exc:
+        return ("Chromium CDP", "off", str(exc))
+
+
 def _mic_row() -> tuple[str, str, str]:
     try:
         import sounddevice as sd
@@ -212,6 +244,10 @@ def checks() -> list[tuple[str, str, str]]:
         rows.append(_chromium_row())
     except Exception as exc:
         rows.append(("Chromium a11y", f"ERROR {exc}", ""))
+    try:
+        rows.append(_chromium_cdp_row())
+    except Exception as exc:
+        rows.append(("Chromium CDP", f"ERROR {exc}", ""))
     rows.append(_mic_row())
     try:
         rows.append(_phone_row())
