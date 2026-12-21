@@ -182,11 +182,19 @@ class PortalBackend:
                 s.keysym(sym, e.kind == "key_down")
             return
         if e.kind == "unicode":
-            for ch in e.text or "":
-                sym = char_keysym(ch)
-                s.keysym(sym, True)
-                e.typed += 1  # on screen once the key is down
-                s.keysym(sym, False)
+            text = e.text or ""
+            if not text:
+                return
+            if hasattr(s, "keysyms"):
+                syms = [char_keysym(ch) for ch in text]
+                s.keysyms([(sym, down) for sym in syms for down in (True, False)])
+                e.typed += len(text)
+            else:
+                for ch in text:
+                    sym = char_keysym(ch)
+                    s.keysym(sym, True)
+                    e.typed += 1  # on screen once the key is down
+                    s.keysym(sym, False)
             return
         if e.kind == "scroll":
             dy, dx = _scroll_steps(e)

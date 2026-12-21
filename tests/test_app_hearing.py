@@ -771,6 +771,28 @@ def test_a_final_that_does_not_come_in_time_fails_the_utterance_in_that_time_not
     assert time.monotonic() - t0 < 2.0
 
 
+def test_unreachable_deepgram_backs_off_so_later_utterances_go_straight_to_clip_fallback():
+    attempts = 0
+
+    def fail_connect(*_a, **_k):
+        nonlocal attempts
+        attempts += 1
+        raise TimeoutError("handshake timed out")
+
+    engine = DeepgramLive("KEY", cooldown_s=0.15)
+    engine.connect = fail_connect
+    first = engine.begin()
+    assert wait_for(lambda: attempts == 1) and wait_for(lambda: first.error is not None)
+    with pytest.raises(ConnectionError):
+        first.finish()
+    assert engine.begin() is None  # during cooldown: Hearing skips Deepgram and uses early/clip STT
+    assert attempts == 1
+    time.sleep(0.2)
+    second = engine.begin()
+    assert second is not None and wait_for(lambda: attempts == 2)
+    engine.close()
+
+
 # ------------------------------------------------- what the island is shown while the user speaks
 
 

@@ -276,6 +276,33 @@ class PortalSession:
     def keysym(self, keysym: int, down: bool) -> None:
         self._call(RD, "NotifyKeyboardKeysym", "oa{sv}iu", self.handle, {}, int(keysym), 1 if down else 0)
 
+    def keysyms(self, pairs: list[tuple[int, bool]], timeout: float = 5.0) -> None:
+        """Pipeline a sequence of keysyms with a single D-Bus reply fence at the end."""
+        if not pairs:
+            return
+        if len(pairs) == 1:
+            self.keysym(*pairs[0])
+            return
+        from jeepney import new_method_call
+        from jeepney.low_level import MessageFlag
+        from jeepney.wrappers import DBusErrorResponse
+
+        addr = self._addr(RD)
+        try:
+            with self._lock:
+                for sym, down in pairs[:-1]:
+                    msg = new_method_call(addr, "NotifyKeyboardKeysym", "oa{sv}iu",
+                                          (self.handle, {}, int(sym), 1 if down else 0))
+                    msg.header.flags |= MessageFlag.no_reply_expected
+                    self.conn.send(msg)
+                sym, down = pairs[-1]
+                last = new_method_call(addr, "NotifyKeyboardKeysym", "oa{sv}iu",
+                                       (self.handle, {}, int(sym), 1 if down else 0))
+                call(self.conn, last, timeout)
+        except (DBusErrorResponse, ConnectionError, OSError) as exc:
+            self.close()
+            raise PortalError(f"the desktop ended the session ({exc})") from exc
+
     # -------------------------------------------------------------- capture
     def pipewire_fd(self) -> int:
         """A PipeWire remote fd for this session's streams. Caller owns it."""

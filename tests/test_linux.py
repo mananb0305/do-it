@@ -257,6 +257,40 @@ def test_an_ended_portal_session_is_replaced(monkeypatch):
     assert b.s is fresh and fresh.calls[-1] == ("button", "left", True)
 
 
+def test_portal_keysyms_pipelines_no_reply_except_final_fence(monkeypatch):
+    from jeepney.low_level import MessageFlag
+
+    from do_it.linux import portal
+
+    sent, replied = [], []
+
+    class Conn:
+        def send(self, msg):
+            sent.append((msg.header.flags, msg.body[2], msg.body[3]))
+
+        def send_and_get_reply(self, msg, timeout):
+            replied.append((msg.header.flags, msg.body[2], msg.body[3]))
+            return ()
+
+        def close(self):
+            pass
+
+    s = object.__new__(portal.PortalSession)
+    s.handle, s.closed, s.conn, s._lock = "/s/1", False, Conn(), __import__("threading").Lock()
+    monkeypatch.setattr("do_it.linux.portal.call", lambda conn, msg, t: conn.send_and_get_reply(msg, t))
+    b = PortalBackend(session=s)
+    b.gate = lambda: None
+    ev = OSEvent("unicode", text="Hi")
+    b.post(ev)
+    assert ev.typed == 2
+    assert sent == [
+        (MessageFlag.no_reply_expected, ord("H"), 1),
+        (MessageFlag.no_reply_expected, ord("H"), 0),
+        (MessageFlag.no_reply_expected, ord("i"), 1),
+    ]
+    assert replied == [(MessageFlag(0), ord("i"), 0)]
+
+
 # ----------------------------------------------------------------- monitor
 PROC_DEVICES = """I: Bus=0011 Vendor=0001 Product=0001 Version=ab83
 N: Name="AT Translated Set 2 keyboard"

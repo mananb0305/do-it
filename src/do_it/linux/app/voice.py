@@ -924,12 +924,14 @@ class _Utterance:
         self.finalize()
         with self.link.lock:
             self.ending = True
-            if not self.missing:
+            if self.error is None and not self.missing:
                 self.link.complete(self)
         if self.error is None and not self.done.wait(engine.finalize_wait_s):
             with self.link.lock:
+                connected = self.link.was_connected
                 where = (f"finals reach {self.link.heard:.2f} s, its speech {self.spoke_to:.2f} s, "
                          f"{self.link.sent:.2f} s sent{'' if self.link.ws else ', not connected'}")
+            engine._note_failure(connected=connected)
             self.link.close()  # a connection that leaves speech unfinalized this long is not kept
             raise TimeoutError(f"Deepgram gave no final transcript within {engine.finalize_wait_s:g} s: {where}")
         if self.error is not None:
@@ -945,7 +947,9 @@ class _Link:
         self.lock = threading.Lock()
         self.sending = threading.Lock()  # one frame at a time, in order, onto the socket
         self.ws = None
+        self.was_connected = False
         self.dead = False
+        self._closed = False
         self.error: Exception | None = None
         self.backlog: list[str | bytes] = []  # frames made before the connection was up
         self.waiting: collections.deque[_Utterance] = collections.deque()
@@ -992,6 +996,7 @@ class _Link:
                     if self.dead:
                         return ws.close()
                     self.ws = ws
+                    self.was_connected = True
                     backlog, self.backlog = self.backlog, []
                 for frame in backlog:
                     ws.send(frame)
@@ -1046,6 +1051,8 @@ class _Link:
         """Finals cover its speech. With the lock held."""
         with contextlib.suppress(ValueError):  # already ended by a failure
             self.waiting.remove(utterance)
+        if not self.dead and self.was_connected and utterance.error is None:
+            self.engine._note_success()
         utterance.done.set()
 
     def fail(self, exc: Exception) -> None:
@@ -1053,8 +1060,11 @@ class _Link:
             if self.dead:
                 return
             self.dead, self.error = True, exc
+            connected, intentional = self.was_connected, self._closed
             waiting, self.waiting = list(self.waiting), collections.deque()
             ws = self.ws
+        if not intentional:
+            self.engine._note_failure(connected=connected)
         self.stop.set()
         for utterance in waiting:
             utterance.error = exc
@@ -1068,6 +1078,7 @@ class _Link:
                 ws.close()
 
     def close(self) -> None:
+        self._closed = True
         self.fail(ConnectionError("Deepgram connection closed"))
 
 
@@ -1079,14 +1090,31 @@ class DeepgramLive:
     URL = "wss://api.deepgram.com/v1/listen"
 
     def __init__(self, api_key: str, language: str = "en", model: str = "nova-3", url: str | None = None,
-                 keepalive_s: float = 4.0, finalize_wait_s: float = 2.5):
+                 keepalive_s: float = 4.0, finalize_wait_s: float = 2.5, cooldown_s: float = 30.0):
         from websockets.sync.client import connect
 
         self.api_key, self.language, self.model = api_key, language, model
         self.url, self.keepalive_s, self.finalize_wait_s = url or self.URL, keepalive_s, finalize_wait_s
+        self.cooldown_s = cooldown_s
         self.connect = connect
         self._lock = threading.Lock()
         self._link: _Link | None = None
+        self._failures = 0
+        self._cooldown_until = 0.0
+
+    def _note_success(self) -> None:
+        with self._lock:
+            self._failures = 0
+            self._cooldown_until = 0.0
+
+    def _note_failure(self, *, connected: bool) -> None:
+        with self._lock:
+            self._failures += 1
+            # A connected socket whose Finalize stalled gets one immediate reconnect before backing off;
+            # an unreachable handshake (or repeated stalls) backs off so clip fallback runs early via Sarvam/local.
+            if self.cooldown_s > 0 and (not connected or self._failures >= 2):
+                delay = min(self.cooldown_s * (2 ** max(0, self._failures - (1 if not connected else 2))), 300.0)
+                self._cooldown_until = max(self._cooldown_until, time.monotonic() + delay)
 
     def address(self) -> str:
         # Interim results only show the user's words on the island as they speak: one is never acted on.
@@ -1094,8 +1122,10 @@ class DeepgramLive:
             "model": self.model, "language": self.language, "encoding": "linear16",
             "sample_rate": AUDIO_RATE, "channels": 1, "smart_format": "true", "interim_results": "true"})
 
-    def begin(self) -> _Utterance:
+    def begin(self) -> _Utterance | None:
         with self._lock:
+            if time.monotonic() < self._cooldown_until:
+                return None
             if self._link is None or self._link.dead:
                 self._link = _Link(self)
             link = self._link
