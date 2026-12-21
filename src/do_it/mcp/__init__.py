@@ -36,25 +36,69 @@ ACT_ON = """
         the laptop's screen). focus and reflex are laptop only. Drawing lines draw on the phone's mirror window. One call is one device; the result is the phone's screen."""
 
 
+def validate_token(token: str | None = None) -> str:
+    """Validate and return the bearer token (32+ printable ASCII characters, no spaces)."""
+    tok = token or os.environ.get("DO_IT_MCP_TOKEN", "")
+    if len(tok) < 32 or not tok.isascii() or not tok.isprintable() or " " in tok:
+        raise ValueError("Set DO_IT_MCP_TOKEN to a random token (32+ printable ASCII characters, no spaces)")
+    return tok
+
+
+def bearer_middleware(app, token: str | None = None):
+    """Attach constant-time Bearer token auth middleware to a Starlette ASGI app."""
+    expected = ("Bearer " + validate_token(token)).encode()
+
+    def wrap(next_app):
+        async def handle(scope, receive, send):
+            if scope["type"] == "http":
+                values = [v for k, v in scope["headers"] if k.lower() == b"authorization"]
+                if len(values) != 1 or not hmac.compare_digest(values[0], expected):
+                    await Response(status_code=401, headers={"WWW-Authenticate": "Bearer"})(scope, receive, send)
+                    return
+            await next_app(scope, receive, send)
+
+        return handle
+
+    app.add_middleware(wrap)
+    return app
+
+
+def validate_http_security(host: str, live: bool, ssl_certfile: str | None, ssl_keyfile: str | None) -> tuple[str | None, str | None]:
+    """Enforce loopback-or-TLS policy; require TLS for non-loopback or HTTP --live."""
+    if bool(ssl_certfile) != bool(ssl_keyfile):
+        raise ValueError("Both --ssl-certfile and --ssl-keyfile must be provided together")
+    if (host != "127.0.0.1" or live) and not ssl_certfile:
+        if host != "127.0.0.1":
+            raise ValueError("Non-loopback HTTP requires --ssl-certfile and --ssl-keyfile (TLS)")
+        raise ValueError("HTTP --live requires --ssl-certfile and --ssl-keyfile (TLS)")
+    if ssl_certfile:
+        for label, path in (("--ssl-certfile", ssl_certfile), ("--ssl-keyfile", ssl_keyfile)):
+            if not os.path.isfile(path):
+                raise ValueError(f"{label} does not exist: {path}")
+    return ssl_certfile, ssl_keyfile
+
+
+async def serve_asgi(app, host: str, port: int, *, ssl_certfile: str | None = None, ssl_keyfile: str | None = None) -> None:
+    """Serve an ASGI app via uvicorn with optional TLS certificates."""
+    import uvicorn
+
+    config = uvicorn.Config(
+        app,
+        host=host,
+        port=port,
+        ssl_certfile=ssl_certfile,
+        ssl_keyfile=ssl_keyfile,
+        log_level="warning",
+    )
+    server = uvicorn.Server(config)
+    await server.serve()
+
+
 class LocalHTTP(FastMCP):
     def streamable_http_app(self, token=None):
-        token = token or os.environ.get("DO_IT_MCP_TOKEN", "")
-        if len(token) < 32 or not token.isascii() or not token.isprintable() or " " in token:
-            raise ValueError("Set DO_IT_MCP_TOKEN to a random token (32+ printable ASCII characters, no spaces)")
-        expected = ("Bearer " + token).encode()
+        tok = validate_token(token)
         app = super().streamable_http_app()
-
-        def authenticate(next_app):
-            async def handle(scope, receive, send):
-                if scope["type"] == "http":
-                    values = [v for k, v in scope["headers"] if k.lower() == b"authorization"]
-                    if len(values) != 1 or not hmac.compare_digest(values[0], expected):
-                        return await Response(status_code=401, headers={"WWW-Authenticate": "Bearer"})(scope, receive, send)
-                await next_app(scope, receive, send)
-            return handle
-
-        app.add_middleware(authenticate)
-        return app
+        return bearer_middleware(app, tok)
 
 
 class Decision(BaseModel):
@@ -182,7 +226,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         """List this session's active, queued, done and stopped tasks."""
         return await bridge.call("tasks")
 
-    async def do_it_act(lines: list[str]):
+    async def do_it_act(lines: list[str], state_id: str | None = None, idempotency_key: str | None = None):
         """Run validated command lines in order through safety in the current mode. Coordinates are JPEG pixels.
         Lines: move X Y | click X Y [left|right|middle] [x2|x3] ["what it is"] | double X Y ["what it is"] | drag X1 Y1 X2 Y2 ["what it ends on"] |
         scroll X Y DX DY (DY > 0 scrolls down, in pixels) | type "text" | press KEY[+KEY] | hold KEY | release KEY |
@@ -228,11 +272,21 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         At most 300 s. It ends by itself when its time or count is up, focus moves, or the user steps in, and unless it
         is judged when nothing new shows for 10 s or most of the screen changes. `reflex` in the result says what it did; while it says running, call
         do_it_observe, which waits for it."""
-        results = await bridge.call("act", lines=lines)
+        extra = {}
+        if state_id is not None:
+            extra["state_id"] = state_id
+        if idempotency_key is not None:
+            extra["idempotency_key"] = idempotency_key
+        results = await bridge.call("act", lines=lines, **extra)
         return screen(await bridge.call("observe", settle=True), results=results)
 
-    async def do_it_act_on(lines: list[str], on: Device = "laptop"):
-        results = await bridge.call("act", lines=lines, **at(on))
+    async def do_it_act_on(lines: list[str], on: Device = "laptop", state_id: str | None = None, idempotency_key: str | None = None):
+        extra = {}
+        if state_id is not None:
+            extra["state_id"] = state_id
+        if idempotency_key is not None:
+            extra["idempotency_key"] = idempotency_key
+        results = await bridge.call("act", lines=lines, **at(on), **extra)
         return screen(await bridge.call("observe", settle=True, **at(on)), results=results)
 
     if phone:
@@ -260,20 +314,19 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
     return m
 
 
-def run(http, live=False):
-    if live and http:
-        raise ValueError("--live works over stdio only")
+def run(http, live=False, ssl_certfile=None, ssl_keyfile=None):
     if not http:
         return build(Bridge(drive=live)).run()
     host, port = http.rsplit(":", 1)
-    if host != "127.0.0.1":
-        raise ValueError("MCP HTTP requires 127.0.0.1")
+    cert, key = validate_http_security(host, live, ssl_certfile, ssl_keyfile)
+    tok = validate_token()
 
     async def serve_http():
         # A shared local brain must survive individual stateless HTTP requests.
-        bridge = Bridge()
+        bridge = Bridge(drive=live)
+        app = build(bridge, host, int(port), http=True).streamable_http_app(tok)
         try:
-            await build(bridge, host, int(port), http=True).run_streamable_http_async()
+            await serve_asgi(app, host, int(port), ssl_certfile=cert, ssl_keyfile=key)
         finally:
             await bridge.close()
 

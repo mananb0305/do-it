@@ -606,7 +606,17 @@ def build_parser() -> argparse.ArgumentParser:
     mcp.add_argument("--http", metavar="127.0.0.1:8766")
     mcp.add_argument("--live", action="store_true",
                      help="Linux: let the MCP client click and type on this desktop (Esc twice stops it)")
+    mcp.add_argument("--ssl-certfile", help="TLS certificate path for HTTP/HTTPS mode")
+    mcp.add_argument("--ssl-keyfile", help="TLS private key path for HTTP/HTTPS mode")
     mcp.set_defaults(func=cmd_mcp)
+    noca = sub.add_parser("noca", help="serve NVIDIA NOCA-compatible Computer Controller REST API")
+    noca.add_argument("--host", default="127.0.0.1")
+    noca.add_argument("--port", type=int, default=8000)
+    noca.add_argument("--live", action="store_true",
+                      help="Linux: allow input injection (requires --ssl-certfile and --ssl-keyfile)")
+    noca.add_argument("--ssl-certfile", help="TLS certificate path")
+    noca.add_argument("--ssl-keyfile", help="TLS private key path")
+    noca.set_defaults(func=cmd_noca)
     app = sub.add_parser("app", help="Linux desktop app: tray, overlay, push to talk (or send a command to the running one)")
     commands = app.add_mutually_exclusive_group()
     for name in ("talk-start", "talk-stop", "talk-toggle", "toggle-panel", "stop", "confirm", "quit"):
@@ -657,7 +667,12 @@ def cmd_serve(args):
 
 def cmd_mcp(args):
     from .mcp import run
-    run(args.http, args.live)
+    run(args.http, args.live, ssl_certfile=args.ssl_certfile, ssl_keyfile=args.ssl_keyfile)
+
+
+def cmd_noca(args):
+    from .noca import run
+    run(args.host, args.port, live=args.live, ssl_certfile=args.ssl_certfile, ssl_keyfile=args.ssl_keyfile)
 
 
 def cmd_app(args):

@@ -1,6 +1,8 @@
 """One app, one task store and at most one acting turn at a time."""
 
 import asyncio
+import base64
+import collections
 import json
 import logging
 import math
@@ -56,7 +58,51 @@ NUMBERS_S = 9.0  # how long the badges of "show numbers" show, and "click 7" mea
 NUMBERED_MAX = 40
 CHECKPOINT_ACTS = 80  # in the app, a request that has made this many acts waits for the user's Yes to go on, and again
 MODES = {"dry-run", "background", "drive"}
+IDEMPOTENCY_MAX = 128
+IDEMPOTENCY_TTL_S = 60.0
 log = logging.getLogger(__name__)
+
+
+class StaleStateError(ValueError):
+    """Caller passed a state_id whose device, size, or foreground window drifted."""
+
+
+class InFlightError(ValueError):
+    """Caller reused an idempotency_key while that request is still executing."""
+
+
+def _encode_focus(key: str) -> str:
+    return base64.urlsafe_b64encode(key.encode("utf-8")).decode("ascii").rstrip("=") if key else ""
+
+
+def _decode_focus(token: str) -> str:
+    if not token:
+        return ""
+    padded = token + "=" * (-len(token) % 4)
+    try:
+        return base64.b64decode(padded.replace("-", "+").replace("_", "/"), validate=True).decode("utf-8")
+    except Exception as exc:
+        raise StaleStateError("invalid state_id") from exc
+
+
+def mint_state_id(device: str, seq: int, focus_key: str, width: int, height: int) -> str:
+    return f"{device}:{int(seq)}:{int(width)}x{int(height)}:{_encode_focus(focus_key)}"
+
+
+def parse_state_id(state_id: str) -> tuple[str, int, int, int, str]:
+    parts = state_id.split(":", 3) if isinstance(state_id, str) else []
+    if len(parts) != 4:
+        raise StaleStateError("invalid state_id format")
+    device, seq_raw, size_raw, focus_tok = parts
+    if device not in {"desktop", "phone"}:
+        raise StaleStateError(f"invalid state_id device: {device!r}")
+    try:
+        seq = int(seq_raw)
+        w_raw, h_raw = size_raw.split("x", 1)
+        w, h = int(w_raw), int(h_raw)
+    except Exception as exc:
+        raise StaleStateError("invalid state_id dimensions") from exc
+    return device, seq, w, h, _decode_focus(focus_tok)
 
 
 def pointer_target(lines):
@@ -175,6 +221,8 @@ class Session:
             self.modes = {"dry-run", "drive"}
             self.consent = True
         self.acted = []  # (t, verb, line) for every acknowledged mutating command
+        self._idempotency: collections.OrderedDict[str, tuple[float, object]] = collections.OrderedDict()
+        self._inflight_keys: set[str] = set()
         self.ink: Ink | None = None
         self.island = IslandBoard()  # where our own surfaces are; Host swaps in the app's, whose island writes it
         self.tell = None  # the app's news channel (news.Tell), set by Host; None outside the app
@@ -1194,12 +1242,104 @@ class Session:
         f, now = look.frame, look.now
         lost = now.caps.lost()
         controls = await asyncio.to_thread(phone.listed, f, now) if not look.withheld and not now.refusal else []
-        return dict(jpeg=f.b64(), seq=f.seq, label=self.status, mode=self.mode, tasks=await self.call("tasks"),
+        app_name = now.app.named() if now.app else ""
+        return dict(jpeg=f.b64(), seq=f.seq,
+                    state_id=mint_state_id("phone", f.seq, app_name, f.width, f.height),
+                    label=self.status, mode=self.mode, tasks=await self.call("tasks"),
                     **({"controls": controls} if controls else {}),
-                    phone=dict(app=now.app.named() if now.app else "", size=[f.width, f.height],
+                    phone=dict(app=app_name, size=[f.width, f.height],
                                **({"withheld": look.withheld} if look.withheld else {}),
                                **({"refused": now.refusal.why} if now.refusal else {}),
                                **({"lost": lost} if lost else {})))
+
+    def _desktop_focus_key(self, frame=None) -> str:
+        desk = frame.meta.get("desk") if frame is not None and getattr(frame, "meta", None) else None
+        if desk is None and self.port.guard is not None:
+            try:
+                desk = self.port.guard.desk()
+            except Exception:
+                return ""
+        if desk is None:
+            return ""
+        if getattr(desk, "focus", None) is not None and (desk.focus.id or desk.focus.names):
+            return str(desk.focus.id or "|".join(desk.focus.names))
+        active = getattr(desk, "active", ()) or ()
+        return "|".join(active)
+
+    def _prune_idempotency(self, now: float) -> None:
+        expired = [k for k, (ts, _) in self._idempotency.items() if now - ts > IDEMPOTENCY_TTL_S]
+        for k in expired:
+            self._idempotency.pop(k, None)
+        while len(self._idempotency) > IDEMPOTENCY_MAX:
+            self._idempotency.popitem(last=False)
+
+    async def _check_state_id(self, state_id: str, *, on: str) -> None:
+        expected_dev = "phone" if on == "phone" else "desktop"
+        dev, _, ew, eh, expected_focus = parse_state_id(state_id)
+        if dev != expected_dev:
+            raise StaleStateError(f"state_id belongs to {dev}, cannot act on {expected_dev}")
+        if expected_dev == "desktop":
+            f = self.ring.newest()
+            if f is not None and (f.width != ew or f.height != eh):
+                raise StaleStateError(f"display size changed from {ew}x{eh} to {f.width}x{f.height}")
+            if expected_focus:
+                current_focus = await asyncio.to_thread(self._desktop_focus_key)
+                if current_focus and current_focus != expected_focus:
+                    raise StaleStateError(f"foreground window changed from {expected_focus!r} to {current_focus!r}")
+        elif expected_focus:
+            phone = await self.linked()
+            now = await asyncio.to_thread(phone.now, time.monotonic())
+            current_app = now.app.named() if now.app else ""
+            if current_app and current_app != expected_focus:
+                raise StaleStateError(f"foreground phone app changed from {expected_focus!r} to {current_app!r}")
+
+    def roots(self) -> list[dict]:
+        """Normalized desktop windows and optional phone target for NOCA/MCP discovery."""
+        out: list[dict] = []
+        desk = None
+        if self.port.guard is not None:
+            try:
+                desk = self.port.guard.desk()
+            except Exception:
+                desk = None
+        f = self.ring.newest()
+        if f is not None:
+            out.append(dict(
+                root_id="desktop:display",
+                kind="desktop",
+                title="Desktop Display",
+                names=["desktop"],
+                rect=dict(x=0, y=0, width=f.width, height=f.height),
+                focused=desk is None or desk.focus is None,
+                device="desktop",
+                capabilities=["visual_observe", "semantic_observe"] if sys.platform.startswith("linux") else ["visual_observe"],
+            ))
+        if desk is not None:
+            focus_id = desk.focus.id if desk.focus else ""
+            for idx, w in enumerate(desk.windows):
+                wid = w.id or f"win-{idx}"
+                out.append(dict(
+                    root_id=f"desktop:window:{wid}",
+                    kind="window",
+                    title=w.title,
+                    names=list(w.names),
+                    rect=dict(x=w.x, y=w.y, width=w.w, height=w.h),
+                    focused=(w.id == focus_id) if focus_id else (bool(desk.active) and bool(set(w.names) & set(desk.active))),
+                    device="desktop",
+                    capabilities=["visual_observe", "semantic_observe"],
+                ))
+        if self.phone is not None:
+            out.append(dict(
+                root_id="phone:android",
+                kind="phone",
+                title="Android Phone",
+                names=["android"],
+                rect=None,
+                focused=False,
+                device="phone",
+                capabilities=["visual_observe", "semantic_observe"],
+            ))
+        return out
 
     async def understand_phone_apps(self):
         """The user's rules understood again with the phone's apps, so a rule naming an app only the phone has ("Never
@@ -1251,6 +1391,8 @@ class Session:
                     jpeg=None if unchanged else f.b64(),
                     **({"screen": effect.UNCHANGED} if unchanged else {}),
                     seq=f.seq,
+                    state_id=mint_state_id("desktop", f.seq, self._desktop_focus_key(f), f.width, f.height),
+                    size=[f.width, f.height],
                     label=self.status,
                     mode=self.mode,
                     tasks=await self.call("tasks"),
@@ -1263,6 +1405,8 @@ class Session:
                       frame_mono=self.clock.to_mono(f.t), received_mono=received_mono, returned_mono=time.monotonic(),
                       jpeg_bytes=0 if unchanged else len(f.jpeg), size=[f.width, f.height], **reacted)
                 return out
+            case "roots":
+                return await asyncio.to_thread(self.roots)
             case "tasks":
                 return [self.describe(t) for t in self.tasks.list()]
             case "task_status":
@@ -1279,6 +1423,17 @@ class Session:
             case "run_task":
                 return await self.start(**args)
             case "act":
+                idem = args.get("idempotency_key")
+                if idem is not None:
+                    now_m = time.monotonic()
+                    self._prune_idempotency(now_m)
+                    if idem in self._idempotency:
+                        self._idempotency.move_to_end(idem)
+                        return self._idempotency[idem][1]
+                    if idem in self._inflight_keys:
+                        raise InFlightError("request with this idempotency_key is already in progress")
+                if args.get("state_id") is not None:
+                    await self._check_state_id(args["state_id"], on=args.get("on", ""))
                 self.idle()
                 self.validate_mode(self.mode)
                 self.effect_t = None
@@ -1289,17 +1444,28 @@ class Session:
                 async def act():
                     await self.checkpoint()
                     await self.fresh()
+                    if args.get("state_id") is not None:
+                        await self._check_state_id(args["state_id"], on=args.get("on", ""))
                     return await self.batch(args["lines"], received, on=args.get("on", ""))
 
+                if idem is not None:
+                    self._inflight_keys.add(idem)
                 self.job = asyncio.create_task(act())
                 try:
-                    return await self.job
+                    result = await self.job
+                    if idem is not None:
+                        now_m = time.monotonic()
+                        self._idempotency[idem] = (now_m, result)
+                        self._prune_idempotency(now_m)
+                    return result
                 except asyncio.CancelledError:
                     if asyncio.current_task().cancelling():
                         raise
                     cause = self.authority.state.cause  # the mouse, the keyboard, a finger on the phone...
                     raise ValueError(f"interrupted: {cause.source.value}" if cause else "interrupted")
                 finally:
+                    if idem is not None:
+                        self._inflight_keys.discard(idem)
                     self.acted_t = self.effect_t or self.clock.now()  # a change seen while watching still counts
                     self.acted_near = None if args.get("on") == "phone" else (self.placed_near or pointer_target(args["lines"]))
                     await self.label("Listening")
