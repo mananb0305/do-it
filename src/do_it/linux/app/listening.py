@@ -55,8 +55,8 @@ VERBS = frozenset("""
     view visit wait watch write zoom
 """.split())
 # Said before the request itself: dropped before the request is looked for.
-OPENERS = frozenset({"ok", "okay", "so", "hey", "alright", "now", "then", "and", "but", "also", "um", "uh", "oh",
-                     "well", "yes", "yeah", "just", "hmm", "please"})
+OPENERS = frozenset({"ok", "okay", "so", "hey", "hi", "hello", "alright", "now", "then", "and", "but", "also", "um",
+                     "uh", "oh", "well", "yes", "yeah", "just", "hmm", "please"})
 # A correction: words that start with one of these always pass.
 CORRECTIONS = frozenset({"no", "nope", "actually", "instead", "wait", "sorry", "not", "don't", "dont", "rather",
                          "stop", "cancel", "undo"})

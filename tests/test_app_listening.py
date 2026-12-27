@@ -79,6 +79,8 @@ def test_narration_and_someone_elses_words_are_not(text):
 
 REQUEST_AFTER_A_LEAD_IN = [
     "Yeah, hi. Can you close Instagram on my phone?",
+    "Yeah hi can you open chrome?",
+    "Hello, please open Chrome.",
     "Yeah. Hi. Close Instagram on my mobile.",
     "Reading your messages now. Can you do one thing? Just close Instagram on my phone.",
     "Okay, it doesn't matter. Go back. Open WhatsApp and open the family group.",
